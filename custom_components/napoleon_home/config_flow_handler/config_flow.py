@@ -215,7 +215,9 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             The options flow instance.
 
         """
-        from custom_components.napoleon_home.config_flow_handler.options_flow import NapoleonHomeOptionsFlow  # noqa: PLC0415
+        from custom_components.napoleon_home.config_flow_handler.options_flow import (  # noqa: PLC0415
+            NapoleonHomeOptionsFlow,
+        )
 
         return NapoleonHomeOptionsFlow()
 

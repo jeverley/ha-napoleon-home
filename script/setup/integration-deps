@@ -1,0 +1,36 @@
+#!/bin/bash
+
+# script/setup/integration-deps: Install what the integration's dependencies need
+#
+# Home Assistant installs these when it starts, but tests import the bluetooth
+# component directly. Versions come from the installed Home Assistant, so they
+# always match it.
+#
+# Usage:
+#   ./script/setup/integration-deps
+
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+
+python - <<'PYTHON' | uv pip install --requirement -
+import json
+from pathlib import Path
+
+import homeassistant
+
+core = Path(homeassistant.__file__).parent / "components"
+manifest = json.loads(Path("custom_components/napoleon_home/manifest.json").read_text())
+requirements = set(manifest["requirements"])
+pending = list(manifest["dependencies"])
+seen = set()
+while pending:
+    domain = pending.pop()
+    if domain in seen:
+        continue
+    seen.add(domain)
+    manifest = json.loads((core / domain / "manifest.json").read_text())
+    requirements.update(manifest.get("requirements", []))
+    pending += manifest.get("dependencies", []) + manifest.get("after_dependencies", [])
+print("\n".join(sorted(requirements)))
+PYTHON

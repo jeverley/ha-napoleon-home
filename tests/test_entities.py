@@ -177,11 +177,10 @@ async def test_retired_selects_are_removed(hass, setup_grill) -> None:
     registry = er.async_get(hass)
     for key in ("tank_unit", "device_model"):
         registry.async_get_or_create("select", DOMAIN, f"{DSN}_{key}")
-    await setup_grill(dtype=1)
+    setup = await setup_grill(dtype=1)
     assert registry.async_get_entity_id("select", DOMAIN, f"{DSN}_tank_unit") is None
     assert registry.async_get_entity_id("select", DOMAIN, f"{DSN}_device_model") is None
-    device = dr.async_get(hass).async_get_device({(DOMAIN, DSN)})
-    assert device is not None
+    [device] = dr.async_entries_for_config_entry(dr.async_get(hass), setup.entry.entry_id)
     assert device.model == "Prestige 500"
 
 

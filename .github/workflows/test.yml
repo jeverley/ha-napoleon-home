@@ -1,0 +1,65 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - "main"
+      - "feat/**"
+  pull_request:
+    branches:
+      - "main"
+
+permissions: {}
+
+jobs:
+  pytest:
+    name: "Tests (${{ matrix.name }} Home Assistant)"
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # requirements_test.txt pins the test package for the oldest supported version.
+          - name: "oldest supported"
+            packages: "--requirement requirements_test.txt"
+            check_types: true
+          # The test package follows Home Assistant releases, sometimes weeks behind.
+          - name: "latest"
+            packages: "pytest-homeassistant-custom-component"
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          version: "0.9.3"
+          enable-cache: true
+          cache-dependency-glob: "**/requirements*.txt"
+
+      - name: Install requirements
+        run: |
+          uv venv .local/ha-venv
+          source .local/ha-venv/bin/activate
+          uv pip install ${{ matrix.packages }}
+          script/setup/integration-deps
+          uv pip list | grep -i "homeassistant"
+
+      - name: Run tests
+        run: script/test
+
+      # Types are only checked on the oldest version, because newer versions change
+      # their own type definitions in ways the code can't satisfy for both.
+      - name: Install type checker
+        if: matrix.check_types
+        run: npm ci --ignore-scripts
+
+      - name: Check types
+        if: matrix.check_types
+        run: script/type-check
