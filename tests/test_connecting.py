@@ -9,13 +9,15 @@ from unittest.mock import patch
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakConnectionError, BleakNotFoundError
 import pytest
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from pytest_homeassistant_custom_component.common import async_fire_time_changed, mock_restore_cache_with_extra_data
 
 from custom_components.napoleon_home.const import CONF_DEVICES
 from custom_components.napoleon_home.repairs import async_create_fix_flow
+from homeassistant.core import State
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
 
 DOMAIN = "napoleon_home"
 DSN = "AC000W000000001"
@@ -440,3 +442,55 @@ async def test_other_problems_never_forget_the_pairing(hass, radio, add_entry, p
             await wait_for_retry(hass)
     assert radio.connections > 0
     assert radio.forgotten == 0
+
+
+TANK = "sensor.grill_tank_weight"
+
+
+async def test_tank_weight_and_fuel_type_stay_while_the_grill_is_off(hass, radio, add_entry) -> None:
+    """The gas left can be checked before a cook, but other readings would mislead."""
+    radio.properties |= {"TNK_WT": 9000.0, "BT_LVL": 4}
+    await start(hass, add_entry(dtype=1))
+    assert hass.states.get(TANK).state == "unavailable"
+    assert hass.states.get("sensor.grill_fuel_type").state == "propane"
+    radio.advertise()
+    await settle(hass)
+    assert hass.states.get("sensor.grill_battery").state == "80"
+    radio.connect_error = BleakNotFoundError()
+    radio.link.drop()
+    await settle(hass)
+    available = {state.entity_id for state in hass.states.async_all() if state.state != "unavailable"}
+    assert available == {TANK, "sensor.grill_fuel_type", "binary_sensor.grill_status"}
+    assert float(hass.states.get(TANK).state) == 9
+
+    radio.connect_error = None
+    radio.properties["TNK_WT"] = 5000.0
+    radio.advertise()
+    await wait_for_retry(hass)
+    assert float(hass.states.get(TANK).state) == 5
+    radio.link.send({"o": "Odp", "i": 900, "p": {"n": "TNK_WT", "v": -14400.0}})
+    await settle(hass)
+    assert hass.states.get(TANK).state == "unknown"
+
+
+async def test_unknown_fuel_type_is_unavailable_while_the_grill_is_off(hass, radio, add_entry) -> None:
+    """There is nothing to show until the grill or the user says what it is."""
+    await start(hass, add_entry())
+    assert hass.states.get("sensor.grill_fuel_type").state == "unavailable"
+
+
+@pytest.mark.parametrize(("value", "unit", "reported"), [(9.0, "kg", None), (19.8, "lb", 1)])
+async def test_tank_weight_survives_a_restart(hass, radio, add_entry, value, unit, reported) -> None:
+    """The last reading comes back in the same unit, until the grill sends another."""
+    mock_restore_cache_with_extra_data(
+        hass, [(State(TANK, str(value)), {"native_value": value, "native_unit_of_measurement": unit})]
+    )
+    hass.config.units = US_CUSTOMARY_SYSTEM if unit == "lb" else METRIC_SYSTEM
+    await start(hass, add_entry())
+    state = hass.states.get(TANK)
+    assert float(state.state) == value
+    assert state.attributes["unit_of_measurement"] == unit
+    radio.properties |= {"TNK_WT": 5000.0} | ({"GS_UNT": reported} if reported else {})
+    radio.advertise()
+    await settle(hass)
+    assert float(hass.states.get(TANK).state) == (11 if unit == "lb" else 5)

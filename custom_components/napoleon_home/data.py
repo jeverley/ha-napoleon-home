@@ -151,13 +151,12 @@ class NapoleonHomeGrillState:
 
         Otherwise the last cook's temperatures would show again until the first
         poll finishes. Targets can also change through the app, and polls may not
-        report them.
+        report them. The tank weight is kept, as no gas is used while the grill is off.
         """
         self.probe_temps = dict.fromkeys(self.probe_temps)
         self.target_temps = dict.fromkeys(self.target_temps)
         self.probe_stat = 0
         self.battery_level = None
-        self.tank_weight = None
 
     def probe_connected(self, probe: int) -> bool:
         """Return True if the given probe (1-indexed) is connected.

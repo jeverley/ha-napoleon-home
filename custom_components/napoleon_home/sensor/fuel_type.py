@@ -48,6 +48,11 @@ class NapoleonHomeFuelTypeSensor(SensorEntity, NapoleonHomeEntity):
         super().__init__(coordinator, entity_description)
 
     @property
+    def available(self) -> bool:
+        """Stay available while the grill is off, as the fuel type doesn't change."""
+        return super().available or self.coordinator.fuel_type is not None
+
+    @property
     def native_value(self) -> str | None:
         """Return the fuel type, or None if it is not known."""
         return self.coordinator.fuel_type

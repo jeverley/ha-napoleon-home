@@ -43,6 +43,8 @@ Each configured grill exposes the following entities.
 | `select` | Temperature unit   | Celsius or Fahrenheit                    |
 | `select` | Display brightness | Low, Medium, or High                     |
 
+Entities are unavailable while the grill is off, except for its status, the fuel type and the last tank weight. If you change the tank while the grill is off, the weight updates the next time it connects.
+
 **Diagnostic** entities appear in the device's diagnostic section:
 
 | Platform        | Entity             | Description                                     |

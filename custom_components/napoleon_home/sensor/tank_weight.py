@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from custom_components.napoleon_home.entity import NapoleonHomeEntity
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
+from homeassistant.components.sensor import (
+    RestoreSensor,
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
 from homeassistant.const import EntityCategory, UnitOfMass
 from homeassistant.util.unit_conversion import MassConverter
 
@@ -73,8 +79,13 @@ def build_gas_tank_name_entity_descriptions() -> tuple[NapoleonHomeTankDebugSens
     )
 
 
-class NapoleonHomeTankWeightSensor(SensorEntity, NapoleonHomeEntity):
-    """Sensor reporting current tank weight."""
+class NapoleonHomeTankWeightSensor(RestoreSensor, NapoleonHomeEntity):
+    """
+    Sensor reporting current tank weight.
+
+    Keeps the last reading while the grill is off, so the gas left can be checked
+    before a cook.
+    """
 
     def __init__(
         self,
@@ -83,6 +94,27 @@ class NapoleonHomeTankWeightSensor(SensorEntity, NapoleonHomeEntity):
     ) -> None:
         """Initialise the tank weight sensor."""
         super().__init__(coordinator, entity_description)
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last reading, unless the grill has already sent one."""
+        await super().async_added_to_hass()
+        data = self.coordinator.data
+        last = await self.async_get_last_sensor_data()
+        if last is None or data.tank_weight is not None or not isinstance(last.native_value, int | float):
+            return
+        in_pounds = last.native_unit_of_measurement == UnitOfMass.POUNDS
+        if data.gs_unt is None:
+            data.gs_unt = int(in_pounds)
+        data.tank_weight = (
+            MassConverter.convert(last.native_value, UnitOfMass.POUNDS, UnitOfMass.KILOGRAMS)
+            if in_pounds
+            else last.native_value
+        )
+
+    @property
+    def available(self) -> bool:
+        """Stay available while the grill is off once there has been a reading."""
+        return super().available or self.coordinator.data.tank_weight is not None
 
     @property
     def native_unit_of_measurement(self) -> str:
