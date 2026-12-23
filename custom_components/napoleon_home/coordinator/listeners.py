@@ -19,6 +19,7 @@ See _handover/CLAUDE.md — Protocol section.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -38,6 +39,7 @@ from custom_components.napoleon_home.const import (
     MAX_CONNECT_FAILURES,
     POLL_PROPS,
     PROP_BSMODE,
+    PROP_TGT_TEMPS,
     PROP_TYPE_BOOL,
 )
 from homeassistant.components.bluetooth import (
@@ -48,7 +50,7 @@ from homeassistant.components.bluetooth import (
     async_register_callback,
 )
 from homeassistant.core import CALLBACK_TYPE, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 
 if TYPE_CHECKING:
@@ -112,6 +114,7 @@ class NapoleonHomeBLEMixin:
         self._stopping: bool = False
         self._circuit_open: bool = False
         self._bsmode_desired: int = 1
+        self._target_write_lock = asyncio.Lock()
 
     # Connection state
 
@@ -390,6 +393,8 @@ class NapoleonHomeBLEMixin:
         """
         self._session = None
         self._authenticated = False
+        if self.data is not None:
+            self.data.target_temps = dict.fromkeys(range(1, 5))
         if self.update_interval is not None:
             # Disconnected from an authenticated session — reset so the next reconnect
             # starts with a clean failure count rather than inheriting stale retries.
@@ -509,7 +514,28 @@ class NapoleonHomeBLEMixin:
             value: The value to set, matching the type indicated by ``type_code``.
 
         """
-        await self._send_msg("Opr", {"n": name, "t": type_code, "v": value})
+        payload = {"n": name, "t": type_code, "v": value}
+
+        if name not in PROP_TGT_TEMPS:
+            await self._send_msg("Opr", payload)
+            return
+
+        async with self._target_write_lock:
+            session = self._session
+            if session is None or not self._authenticated or not session.connected:
+                raise HomeAssistantError("Grill is not connected")
+
+            probe = PROP_TGT_TEMPS.index(name) + 1
+            previous = self.data.target_temps.get(probe)
+
+            await session.write_msg("Opr", payload, confirm_property=True)
+
+            if self._session is not session or not self._authenticated or not session.connected:
+                raise HomeAssistantError("Grill disconnected during target write")
+
+            if self.data.target_temps.get(probe) == previous:
+                self.data.update_from_property(name, value)
+                self.async_set_updated_data(self.data)
 
     async def async_set_bsmode(self, value: int) -> None:
         """Write BSMODE and persist as the desired value so re-assert logic uses it."""

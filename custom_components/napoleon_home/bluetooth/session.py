@@ -44,7 +44,7 @@ from custom_components.napoleon_home.const import (
     LOGGER,
     OUTBOX_UUID,
 )
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 
 _AUTH_NOT_PROVISIONED = "not_provisioned"
 _AUTH_REJECTED = "rejected"
@@ -282,6 +282,7 @@ class NapoleonHomeBLESession:
         payload: dict[str, Any] | None = None,
         *,
         ack_seq: int | None = None,
+        confirm_property: bool = False,
     ) -> None:
         """
         Encode and write a protocol message to the inbox characteristic.
@@ -292,9 +293,12 @@ class NapoleonHomeBLESession:
             ack_seq: When set, use this sequence number verbatim (for ``odp`` ACK
                 replies that must echo the received message's ``i`` value).
                 When None, auto-increment the session-local sequence counter.
+            confirm_property: Wait for a matching property acknowledgement.
 
         """
         if self._client is None:
+            if confirm_property:
+                raise HomeAssistantError("Grill disconnected")
             LOGGER.debug(
                 "Napoleon Home %s: write_msg(%s) called while disconnected — dropped",
                 self._mac,
@@ -316,12 +320,45 @@ class NapoleonHomeBLESession:
             len(chunks),
             self._mtu,
         )
-        async with self._write_lock:
-            if self._client is None:
+        ack: asyncio.Future[bool] | None = asyncio.get_running_loop().create_future() if confirm_property else None
+
+        def on_ack(reply: dict[str, Any]) -> None:
+            if ack is None or ack.done() or reply.get("i") != seq:
                 return
-            ble_client = self._client
-            for chunk in chunks:
-                await ble_client.write_gatt_char(INBOX_UUID, chunk, response=True)
+            if reply.get("o") == "ukn":
+                ack.set_result(False)
+            elif reply.get("o") == "opr":
+                response = reply.get("p") or {}
+                if response.get("n") == (payload or {}).get("n"):
+                    ack.set_result(reply.get("s") in (None, 0))
+
+        if confirm_property:
+            self.register_handler("opr", on_ack)
+            self.register_handler("ukn", on_ack)
+
+        try:
+            async with self._write_lock:
+                if self._client is None:
+                    if confirm_property:
+                        raise HomeAssistantError("Grill disconnected")
+                    return
+                ble_client = self._client
+                for chunk in chunks:
+                    await ble_client.write_gatt_char(INBOX_UUID, chunk, response=True)
+
+            if ack is not None:
+                try:
+                    accepted = await asyncio.wait_for(ack, timeout=5)
+                except TimeoutError as err:
+                    raise HomeAssistantError("Grill target acknowledgement timed out") from err
+                if not accepted:
+                    raise HomeAssistantError("Grill rejected target write")
+        finally:
+            if confirm_property:
+                self.unregister_handler("opr", on_ack)
+                self.unregister_handler("ukn", on_ack)
+                if ack is not None and not ack.done():
+                    ack.cancel()
 
     async def check_provisioned(self) -> bool | None:
         """

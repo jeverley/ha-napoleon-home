@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from custom_components.napoleon_home.const import PROP_TGT_TEMPS, PROP_TYPE_DECIMAL
+from custom_components.napoleon_home.const import PROP_TGT_TEMPS, PROP_TYPE_STRING
 from custom_components.napoleon_home.entity import NapoleonHomeEntity
-from homeassistant.components.number import NumberEntity, NumberEntityDescription, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberEntityDescription, NumberMode
 from homeassistant.const import UnitOfTemperature
 
 if TYPE_CHECKING:
@@ -31,6 +32,7 @@ ENTITY_DESCRIPTIONS: tuple[NapoleonHomeTargetTempNumberEntityDescription, ...] =
         key="grill_target" if probe == 4 else f"probe_{probe}_target",
         translation_key="grill_target" if probe == 4 else f"probe_{probe}_target",
         mode=NumberMode.BOX,
+        device_class=NumberDeviceClass.TEMPERATURE,
         native_step=1.0,
         probe=probe,
     )
@@ -41,8 +43,8 @@ ENTITY_DESCRIPTIONS: tuple[NapoleonHomeTargetTempNumberEntityDescription, ...] =
 class NapoleonHomeTargetTempNumber(NumberEntity, NapoleonHomeEntity):
     """Number entity for setting a target temperature on a Napoleon Home probe.
 
-    The native unit and min/max range adjust dynamically to match the grill's
-    current temperature unit setting (TUNIT: 0 = Celsius, 1 = Fahrenheit).
+    BLE target values are expressed in Celsius; Home Assistant converts them
+    to the configured display unit.
 
     """
 
@@ -58,18 +60,18 @@ class NapoleonHomeTargetTempNumber(NumberEntity, NapoleonHomeEntity):
 
     @property
     def native_unit_of_measurement(self) -> str:
-        """Return the temperature unit matching the grill's current TUNIT setting."""
-        return UnitOfTemperature.CELSIUS if self.coordinator.data.tunit == 0 else UnitOfTemperature.FAHRENHEIT
+        """Return the native BLE temperature unit."""
+        return UnitOfTemperature.CELSIUS
 
     @property
     def native_min_value(self) -> float:
-        """Return the minimum settable temperature in the current unit."""
-        return 40.0 if self.coordinator.data.tunit == 0 else 100.0
+        """Return the minimum settable temperature in Celsius."""
+        return 40.0
 
     @property
     def native_max_value(self) -> float:
-        """Return the maximum settable temperature in the current unit."""
-        return 380.0 if self.coordinator.data.tunit == 0 else 720.0
+        """Return the maximum settable temperature in Celsius."""
+        return 380.0
 
     @property
     def native_value(self) -> float | None:
@@ -99,4 +101,4 @@ class NapoleonHomeTargetTempNumber(NumberEntity, NapoleonHomeEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Set the target temperature for this probe on the grill."""
         prop_name = PROP_TGT_TEMPS[self.entity_description.probe - 1]
-        await self.coordinator.async_set_property(prop_name, PROP_TYPE_DECIMAL, value)
+        await self.coordinator.async_set_property(prop_name, PROP_TYPE_STRING, json.dumps({"ptr": [value]}))

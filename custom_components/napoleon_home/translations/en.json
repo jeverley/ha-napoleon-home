@@ -210,6 +210,18 @@
     "button": {
       "power_off": {
         "name": "Power off"
+      },
+      "clear_grill_target": {
+        "name": "Clear grill target"
+      },
+      "clear_probe_1_target": {
+        "name": "Clear probe 1 target"
+      },
+      "clear_probe_2_target": {
+        "name": "Clear probe 2 target"
+      },
+      "clear_probe_3_target": {
+        "name": "Clear probe 3 target"
       }
     }
   },

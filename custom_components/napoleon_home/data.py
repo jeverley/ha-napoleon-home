@@ -15,6 +15,7 @@ https://developers.home-assistant.io/docs/config_entries_index
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -189,4 +190,14 @@ class NapoleonHomeGrillState:
             self.probe_temps[probe] = float(value) if value != "" else None
         elif name in PROP_TGT_TEMPS:
             probe = PROP_TGT_TEMPS.index(name) + 1
-            self.target_temps[probe] = float(value) if value != "" else None
+            # On newer firmware, polling returns an empty string even while
+            # a target is active. Preserve the last confirmed value.
+            if value == "":
+                return
+            try:
+                if isinstance(value, str) and value.lstrip().startswith("{"):
+                    value = json.loads(value)["ptr"][0]
+                target = float(value)
+            except (ValueError, TypeError, KeyError, IndexError):
+                return
+            self.target_temps[probe] = target if target < PROBE_DISCONNECTED else None
