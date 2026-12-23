@@ -391,7 +391,7 @@ class NapoleonHomeBLESession:
                 with contextlib.suppress(asyncio.QueueFull):
                     auth_queue.put_nowait(f"challenge:{challenge}")
             elif t == 2:
-                s = payload.get("s")
+                s = msg.get("s", payload.get("s"))
                 token = _AUTH_REJECTED if s == BLE_AUTH_STATUS_REJECTED else _AUTH_ACCEPTED
                 with contextlib.suppress(asyncio.QueueFull):
                     auth_queue.put_nowait(token)
