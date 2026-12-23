@@ -13,15 +13,22 @@ For more information on the Ayla BLE protocol:
 See _handover/CLAUDE.md — Protocol section.
 """
 
-from .errors import NapoleonHomeAlreadyBondedError, NapoleonHomeNotProvisionedError
+from .errors import (
+    NapoleonHomeAlreadyBondedError,
+    NapoleonHomeDisconnectedError,
+    NapoleonHomeNotProvisionedError,
+    NapoleonHomeWriteRejectedError,
+)
 from .protocol import NapoleonHomeOutboxAssembler, compute_hmac, decode_msg, encode_inbox, make_msg
 from .session import NapoleonHomeBLESession
 
 __all__ = [
     "NapoleonHomeAlreadyBondedError",
     "NapoleonHomeBLESession",
+    "NapoleonHomeDisconnectedError",
     "NapoleonHomeNotProvisionedError",
     "NapoleonHomeOutboxAssembler",
+    "NapoleonHomeWriteRejectedError",
     "compute_hmac",
     "decode_msg",
     "encode_inbox",

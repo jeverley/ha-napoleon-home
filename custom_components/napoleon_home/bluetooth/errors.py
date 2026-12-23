@@ -11,3 +11,16 @@ class NapoleonHomeNotProvisionedError(HomeAssistantError):
 
 class NapoleonHomeAlreadyBondedError(HomeAssistantError):
     """Raised when the grill refuses writes with ATT 0x05 — bonded to another device."""
+
+
+class NapoleonHomeWriteRejectedError(HomeAssistantError):
+    """Raised when the grill answers a property write with an error status."""
+
+    def __init__(self, status: int | None) -> None:
+        """Store the Ayla status code the grill returned."""
+        super().__init__(f"grill refused the write (s:{status})")
+        self.status = status
+
+
+class NapoleonHomeDisconnectedError(HomeAssistantError):
+    """Raised when the grill disconnects before it answers a property write."""

@@ -29,11 +29,7 @@ class NapoleonHomeTankCalibrationNumberEntityDescription(NumberEntityDescription
 
 
 def build_entity_descriptions() -> tuple[NapoleonHomeTankCalibrationNumberEntityDescription, ...]:
-    """Build the empty/full tank calibration number descriptions.
-
-    Only ever called once a grill resolves to a portable propane tank — see
-    ``NapoleonHomeDataUpdateCoordinator.async_add_gas_tank_listener``.
-    """
+    """Build the empty/full tank calibration number descriptions."""
     return (
         NapoleonHomeTankCalibrationNumberEntityDescription(
             key="empty_tank_weight",
@@ -83,8 +79,6 @@ class NapoleonHomeTankCalibrationNumber(NumberEntity, NapoleonHomeEntity):
     @property
     def native_min_value(self) -> float:
         """Return the minimum calibration value in the current unit (0-200 kg range)."""
-        if self.coordinator.data.gs_unt == 1:
-            return MassConverter.convert(200, UnitOfMass.KILOGRAMS, UnitOfMass.POUNDS)
         return 0
 
     @property
@@ -123,8 +117,3 @@ class NapoleonHomeTankCalibrationNumber(NumberEntity, NapoleonHomeEntity):
             value_kg = value
         grams = round(MassConverter.convert(value_kg, UnitOfMass.KILOGRAMS, UnitOfMass.GRAMS))
         await self.coordinator.async_set_property_by_concept(self.entity_description.concept, grams)
-        if self.entity_description.concept == "empty_tank_weight":
-            self.coordinator.data.empty_tank_weight = value_kg
-        else:
-            self.coordinator.data.full_tank_weight = value_kg
-        self.coordinator.async_set_updated_data(self.coordinator.data)

@@ -363,9 +363,10 @@ See `.github/instructions/blueprint.config_flow.instructions.md` for comprehensi
 - Auth flow: app sends `Oac t:1` with `"i":"android.user@email.com"` (fixed constant, not the account email), grill replies with nonce or `s:6` (not provisioned), app computes HMAC and sends `Oac t:2`, grill confirms (`oac t:2` with no `s` field = accepted; `s:4` = wrong HMAC)
 - Poll: send `Gpr {"n": "<property>", "t": <type_code>}` → grill replies with `gpr {"n": ..., "v": ..., "t": <type>}` (no ACK needed). The `t` field in the request is required for some properties (e.g. `DTYPE`, `GS_UNT`, `REGN`, `battery_low_alert`) — omitting it gets a rejection with no `v` field and a status code instead (`s:1` general failure or `s:7` required field missing), even though most properties tolerate its absence
 - Push: grill sends `Odp {"n": ..., "v": ..., "e": 1, "t": <type>}` → app ACKs with `odp` (same `i`, name only); coordinator calls `async_set_updated_data` immediately
-- Write: send `Opr {"n": ..., "t": <type_code>, "v": <value>}` → grill replies with `opr`; `ukn {"o":"ukn","i":N,"s":3}` means invalid command (uses `s` not `p`)
+- Write: send `Opr {"n": ..., "t": <type_code>, "v": <value>}` → grill replies with `opr`; `ukn {"o":"ukn","i":N,"s":3}` means invalid command (uses `s` not `p`). An error puts the status in a top-level `s`. Entities write through `async_set_property`, which waits for the reply with the same `i`, raises `HomeAssistantError` on refusal or timeout, and only then updates state. The app does not read values back, so neither do we
+- Targets: written as type 4 text, `{"ptr":[63.0]}`, always in Celsius, with `4095.0` meaning no target. Polls may return an empty string while a target is active, so the last confirmed value is kept until disconnect
 - Ayla type codes for `t` field in `Opr`/`gpr`/`Odp`: `0`=int, `1`=decimal, `3`=bool, `4`=string
-- Ayla `s` status codes (present instead of `p`/`v` on a rejected request): `1`=general failure, `3`=invalid command, `4`=permanent auth failure, `6`=not provisioned, `7`=required field missing
+- Ayla `s` status codes (present instead of `p`/`v` on a rejected request): `1`=general failure, `3`=invalid command, `4`=permanent auth failure, `5`=permission denied, `6`=not provisioned, `7`=required field missing
 - **Odp/WiFi interaction (critical):** when grill has active WiFi/MQTT, it does NOT push `PRB_TMP_*` temperatures via BLE — they go via MQTT to Ayla cloud instead. State-change pushes (`PRB_STAT`, `TUNIT`, `LCD_OFF` etc.) still arrive over BLE. This is why `Gpr` polling at 30 s is required for temperature values in normal home use.
 - Connection lifecycle: startup always waits for a genuine advertisement — `_async_setup` calls `_register_bt_callback` directly (no cached-device fast-path); `async_register_callback` fires immediately with HA's bluetooth history, so `_skip_history_replay` suppresses that synchronous replay and requires a real new advertisement to trigger a connect; `_connecting: bool` flag prevents concurrent `_connect_and_run` tasks from rapid re-advertisements; on disconnect `_on_disconnect` re-registers the advertisement callback; `_circuit_open: bool` is set after `MAX_CONNECT_FAILURES` to permanently suppress re-registration until entry reload
 - Failure cap: `BleakNotFoundError`/`TimeoutError` from `establish_connection` (e.g. grill busy with another app) are caught before the outer failure counter and do not increment `_connect_failures`; `_connect_failures` resets to 0 after successful authentication **and** on clean disconnect from an authenticated session (so a powered-off grill doesn't accumulate failures toward the circuit breaker)
@@ -379,7 +380,7 @@ See `.github/instructions/blueprint.config_flow.instructions.md` for comprehensi
 - `PRB_TMP_*` = `4095.0` when probe not connected; use `PRB_STAT` bitmask for `available` (more reliable than value sentinel)
 - `PRB_STAT` bitmask: bit 0 = probe 1, bit 1 = probe 2, bit 2 = probe 3, bit 3 = probe 4
 - `TNK_WT`: any negative value means no valid reading — not a fixed sentinel; the exact negative value depends on the unit's calibration constants (e.g. `-14400` has been observed but isn't a designed flag value)
-- `DTYPE`: fuel type, device-reported — `1`/`2` = propane presets (portable tank present), `3`/`4` = natural gas presets (fixed line, no tank to weigh). Tank-related entities (weight, calibration, unit, tank name, calibrated) are only _created_ once DTYPE first resolves to a propane preset — see `NapoleonHomeDataUpdateCoordinator.async_add_gas_tank_listener` — not merely marked unavailable, since fuel type is factory-set and never changes at runtime. `tank_calibrated` additionally reflects `TNK_WT >= 0` as its own on/off state once created
+- `DTYPE`: fuel type and grill size. The numbering differs between models, see `gas_models` on each device profile. Some grills refuse to report it over BLE, so it is read from the cloud at setup and reauth, and the user can override it in the options. Tank entities (weight, calibration, unit, tank name, calibrated) are left out only when the fuel type is known to be natural gas, see `has_gas_tank` on the coordinator. `tank_calibrated` reflects `TNK_WT >= 0`
 - `PRB_TMP_FOUR` quirk: Prestige IF2 has 3 physical probe sockets; probe 4 reads 0.0 at ambient while physical probes read ~24 °C — may be an internal grill thermistor that only reports values when the burner heats the hood above ambient (unconfirmed)
 
 **GATT readable characteristics (service `0000fe28`):**
@@ -436,15 +437,15 @@ Notes:
 
 Gas tank:
 
-| Property      | Meaning                                                          |
-| ------------- | ---------------------------------------------------------------- |
-| `GS_UNT`      | Gas unit (0=kg, 1=lbs)                                           |
-| `GS_TNK_NAME` | Gas tank name                                                    |
-| `TNK_WT`      | Tank weight (negative = no valid reading)                        |
-| `EMTY_TNK_W`  | Empty tank weight                                                |
-| `F_TNKWT`     | Full tank weight                                                 |
-| `NTC_VLU`     | NTC thermistor reading (tank weight sensor)                      |
-| `DTYPE`       | Fuel type (<=2 propane, >2 natural gas — no tank on natural gas) |
+| Property      | Meaning                                                      |
+| ------------- | ------------------------------------------------------------ |
+| `GS_UNT`      | Gas unit (0=kg, 1=lbs), changed through the cloud by the app |
+| `GS_TNK_NAME` | Gas tank name                                                |
+| `TNK_WT`      | Tank weight (negative = no valid reading)                    |
+| `EMTY_TNK_W`  | Empty tank weight                                            |
+| `F_TNKWT`     | Full tank weight                                             |
+| `NTC_VLU`     | NTC thermistor reading (tank weight sensor)                  |
+| `DTYPE`       | Fuel type and size (Prestige: <=2 propane, >2 natural gas)   |
 
 Probe / cook names:
 

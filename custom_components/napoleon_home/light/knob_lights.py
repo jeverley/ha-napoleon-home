@@ -53,11 +53,7 @@ class NapoleonHomeBacklightLight(LightEntity, NapoleonHomeEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the backlights on."""
         await self.coordinator.async_set_property_by_concept("knob_backlight", 0)
-        self.coordinator.data.lcd_off = False
-        self.coordinator.async_set_updated_data(self.coordinator.data)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the backlights off (LCD_OFF = 1)."""
         await self.coordinator.async_set_property_by_concept("knob_backlight", 1)
-        self.coordinator.data.lcd_off = True
-        self.coordinator.async_set_updated_data(self.coordinator.data)

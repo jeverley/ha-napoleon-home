@@ -6,6 +6,7 @@ settings and manage grills after initial configuration.
 
 Available actions:
     settings:     Adjust poll interval.
+    fuel_type:    Choose a grill's fuel type when it can't be detected.
     add_grill:    Authenticate with Napoleon account and add another grill.
     remove_grill: Select and remove a configured grill.
 
@@ -32,6 +33,8 @@ from custom_components.napoleon_home.const import (
     CONF_BT_MAC,
     CONF_DEVICES,
     CONF_DSN,
+    CONF_DTYPE,
+    CONF_FUEL_TYPE,
     CONF_LOCAL_KEY,
     CONF_LOCAL_KEY_ID,
     CONF_MODEL,
@@ -41,7 +44,12 @@ from custom_components.napoleon_home.const import (
     DOMAIN,
     LOGGER,
 )
-from custom_components.napoleon_home.device_profiles import resolve_profile
+from custom_components.napoleon_home.device_profiles import (
+    PRESTIGE_PROFILE,
+    FuelType,
+    get_profile_by_key,
+    resolve_profile,
+)
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_REGION, CONF_USERNAME
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
@@ -64,13 +72,15 @@ _PASSWORD_SCHEMA = vol.Schema(
     }
 )
 
+_FUEL_TYPE_AUTOMATIC = "automatic"
+
 
 class NapoleonHomeOptionsFlow(config_entries.OptionsFlow):
     """
     Handle the options flow for napoleon_home.
 
-    Presents a menu with three choices: adjust settings, add a grill, or remove
-    a grill. Add-grill authenticates with the stored account credentials (plus a
+    Presents a menu to adjust settings, choose a grill's fuel type, add a grill,
+    or remove a grill. Add-grill authenticates with the stored account credentials (plus a
     re-entered password) and adds the selected device to ``entry.data[CONF_DEVICES]``.
     Remove-grill presents a picker and deletes the selected device.
 
@@ -88,7 +98,7 @@ class NapoleonHomeOptionsFlow(config_entries.OptionsFlow):
         """Show the options menu."""
         return self.async_show_menu(
             step_id="init",
-            menu_options=["settings", "add_grill", "remove_grill"],
+            menu_options=["settings", "fuel_type", "add_grill", "remove_grill"],
         )
 
     async def async_step_settings(
@@ -102,6 +112,50 @@ class NapoleonHomeOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_form(
             step_id="settings",
             data_schema=get_options_schema(self.config_entry.options),
+        )
+
+    async def async_step_fuel_type(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> config_entries.ConfigFlowResult:
+        """Choose the fuel type for each gas grill, or leave it to detection."""
+        entry = self.config_entry
+        devices: dict[str, dict[str, Any]] = entry.data.get(CONF_DEVICES, {})
+        # Fields are labelled with the grill's name, so keep the names distinct.
+        fields = {
+            f"{device.get('name', dsn)} ({dsn})": dsn
+            for dsn, device in devices.items()
+            if get_profile_by_key(device.get(CONF_MODEL, PRESTIGE_PROFILE.key)).gas_models
+        }
+        if not fields:
+            return self.async_abort(reason="no_gas_grills")
+
+        if user_input is not None:
+            updated_devices = dict(devices)
+            for label, dsn in fields.items():
+                device = {key: value for key, value in devices[dsn].items() if key != CONF_FUEL_TYPE}
+                if user_input[label] != _FUEL_TYPE_AUTOMATIC:
+                    device[CONF_FUEL_TYPE] = user_input[label]
+                updated_devices[dsn] = device
+            # The entry's update listener reloads it, which adds any tank entities.
+            self.hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_DEVICES: updated_devices})
+            return self.async_abort(reason="fuel_type_saved")
+
+        selector = SelectSelector(
+            SelectSelectorConfig(
+                options=[_FUEL_TYPE_AUTOMATIC, *FuelType],
+                mode=SelectSelectorMode.DROPDOWN,
+                translation_key="fuel_type",
+            )
+        )
+        return self.async_show_form(
+            step_id="fuel_type",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(label, default=devices[dsn].get(CONF_FUEL_TYPE, _FUEL_TYPE_AUTOMATIC)): selector
+                    for label, dsn in fields.items()
+                }
+            ),
         )
 
     async def async_step_add_grill(
@@ -249,6 +303,7 @@ class NapoleonHomeOptionsFlow(config_entries.OptionsFlow):
                 CONF_LOCAL_KEY_ID: local_key_id,
                 CONF_MODEL: profile.key,
                 CONF_OEM_MODEL: oem_model,
+                CONF_DTYPE: await client.async_fetch_dtype(access_token, dsn) if profile.gas_models else None,
                 "name": name,
             },
         }

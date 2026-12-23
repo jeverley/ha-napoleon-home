@@ -60,6 +60,7 @@
         "title": "Napoleon Home",
         "menu_options": {
           "settings": "Settings",
+          "fuel_type": "Fuel type",
           "add_grill": "Add grill",
           "remove_grill": "Remove grill"
         }
@@ -93,6 +94,10 @@
         "data": {
           "mac": "Grill"
         }
+      },
+      "fuel_type": {
+        "title": "Fuel type",
+        "description": "Sets whether each grill uses a propane tank or a natural gas line. Tank entities are left out for natural gas. Leave it on Automatic to use what the grill or your Napoleon account reports."
       }
     },
     "error": {
@@ -103,7 +108,9 @@
     "abort": {
       "grill_added": "The Napoleon Home grill has been added.",
       "grill_removed": "The Napoleon Home grill has been removed.",
-      "no_devices_found": "No unconfigured Napoleon Prestige grills found in your account."
+      "no_devices_found": "No unconfigured Napoleon Prestige grills found in your account.",
+      "fuel_type_saved": "The fuel type has been saved.",
+      "no_gas_grills": "None of your grills use gas."
     }
   },
   "exceptions": {
@@ -112,6 +119,18 @@
     },
     "ble_auth_rejected": {
       "message": "BLE key rejected by grill — the local key has rotated. Please reauthenticate."
+    },
+    "write_not_connected": {
+      "message": "The change was not made because the grill is not connected."
+    },
+    "write_rejected": {
+      "message": "The grill refused the change to {property} (status {status})."
+    },
+    "write_timeout": {
+      "message": "The grill did not confirm the change to {property}, so it may not have been made."
+    },
+    "write_failed": {
+      "message": "The change to {property} could not be sent to the grill over Bluetooth."
     }
   },
   "entity": {
@@ -163,6 +182,13 @@
           "propane": "Propane",
           "natural_gas": "Natural gas"
         }
+      },
+      "tank_unit": {
+        "name": "Tank unit",
+        "state": {
+          "kg": "Kilograms",
+          "lbs": "Pounds"
+        }
       }
     },
     "light": {
@@ -177,16 +203,6 @@
           "celsius": "Celsius",
           "fahrenheit": "Fahrenheit"
         }
-      },
-      "tank_unit": {
-        "name": "Tank unit",
-        "state": {
-          "kg": "Kilograms",
-          "lbs": "Pounds"
-        }
-      },
-      "device_model": {
-        "name": "Device model"
       },
       "display_brightness": {
         "name": "Display brightness",
@@ -223,6 +239,18 @@
     "button": {
       "power_off": {
         "name": "Power off"
+      },
+      "clear_probe_1_target": {
+        "name": "Clear probe 1 target"
+      },
+      "clear_probe_2_target": {
+        "name": "Clear probe 2 target"
+      },
+      "clear_probe_3_target": {
+        "name": "Clear probe 3 target"
+      },
+      "clear_grill_target": {
+        "name": "Clear grill target"
       }
     }
   },
@@ -247,6 +275,15 @@
             "description": "{name} reports it is not provisioned (s:6). Open the Napoleon app and provision the grill, then click Submit to restore the connection."
           }
         }
+      }
+    }
+  },
+  "selector": {
+    "fuel_type": {
+      "options": {
+        "automatic": "Automatic",
+        "propane": "Propane",
+        "natural_gas": "Natural gas"
       }
     }
   }

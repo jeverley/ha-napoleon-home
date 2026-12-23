@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from custom_components.napoleon_home.const import PARALLEL_UPDATES as PARALLEL_UPDATES
 
+from .clear_target import NapoleonHomeClearTargetButton, build_entity_descriptions as build_clear_target_descriptions
 from .power_off import ENTITY_DESCRIPTIONS, NapoleonHomePowerOffButton
 
 if TYPE_CHECKING:
@@ -28,5 +29,14 @@ async def async_setup_entry(
                     entity_description=entity_description,
                 )
                 for entity_description in ENTITY_DESCRIPTIONS
+            ),
+        )
+        async_add_entities(
+            (
+                NapoleonHomeClearTargetButton(
+                    coordinator=coordinator,
+                    entity_description=entity_description,
+                )
+                for entity_description in build_clear_target_descriptions(coordinator.profile)
             ),
         )

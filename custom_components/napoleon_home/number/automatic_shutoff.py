@@ -53,5 +53,3 @@ class NapoleonHomeAutoShutoffNumber(NumberEntity, NapoleonHomeEntity):
         """Set the auto-shutoff timeout on the grill."""
         minutes = int(value) * 60
         await self.coordinator.async_set_property_by_concept("auto_shutoff", minutes)
-        self.coordinator.data.auto_t_out = minutes
-        self.coordinator.async_set_updated_data(self.coordinator.data)

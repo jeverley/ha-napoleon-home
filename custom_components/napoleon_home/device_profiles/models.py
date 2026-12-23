@@ -9,7 +9,23 @@ this module trivially testable and free of import-order concerns.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import enum
+
+
+class FuelType(enum.StrEnum):
+    """Gas supply a grill is built for."""
+
+    PROPANE = "propane"
+    NATURAL_GAS = "natural_gas"
+
+
+@dataclass(frozen=True, kw_only=True)
+class GasModel:
+    """The fuel type and grill size that one DTYPE value stands for."""
+
+    fuel_type: FuelType
+    size: int
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -135,6 +151,8 @@ class DeviceProfile:
             property this model exposes. Keying by a stable concept name
             (rather than the raw wire name) is what lets entity code stay
             model-agnostic across completely different naming conventions.
+        gas_models: What each DTYPE value means on this model. The numbering
+            differs between models, so it can't be shared.
 
     """
 
@@ -146,6 +164,7 @@ class DeviceProfile:
     probes: tuple[ProbeChannel, ...]
     capabilities: DeviceCapabilities
     properties: Mapping[str, PropertySpec]
+    gas_models: Mapping[int, GasModel] = field(default_factory=dict)
 
     @property
     def poll_properties(self) -> list[PropertySpec]:

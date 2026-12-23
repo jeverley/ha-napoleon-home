@@ -26,7 +26,7 @@ from typing import Any
 
 import aiohttp
 
-from custom_components.napoleon_home.const import LOGGER, _AylaRegion
+from custom_components.napoleon_home.const import LOGGER, PROP_DTYPE, _AylaRegion
 from custom_components.napoleon_home.device_profiles import SUPPORTED_OEM_MODELS
 
 
@@ -268,6 +268,26 @@ class NapoleonHomeApiClient:
 
         """
         return await self._async_fetch_local_key(access_token, dsn)
+
+    async def async_fetch_dtype(self, access_token: str, dsn: str) -> int | None:
+        """
+        Fetch DTYPE, which says whether the grill runs on propane or natural gas.
+
+        The grill can refuse to report it over Bluetooth, so the cloud is asked
+        while an access token is at hand. Setup works without it, so failures are
+        logged and None is returned.
+        """
+        url = f"https://{self._region.device_host}/apiv1/dsns/{dsn}/properties.json"
+        headers = {"Authorization": f"auth_token {access_token}"}
+        try:
+            data = await self._api_wrapper(method="get", url=url, headers=headers)
+            for item in data:
+                prop = item.get("property", {})
+                if prop.get("name") == PROP_DTYPE and prop.get("value") is not None:
+                    return int(prop["value"])
+        except (NapoleonHomeApiClientError, AttributeError, TypeError, ValueError) as err:
+            LOGGER.warning("Napoleon Home %s: could not read the fuel type from the cloud: %s", dsn, err)
+        return None
 
     async def async_fetch_device_by_mac(
         self,

@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 from homeassistant.components.bluetooth import async_rediscover_address
 from homeassistant.const import CONF_REGION, Platform
+from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 import homeassistant.helpers.config_validation as cv
 
 from .const import (
@@ -21,7 +23,7 @@ from .const import (
     LOGGER,
 )
 from .coordinator import NapoleonHomeDataUpdateCoordinator
-from .device_profiles import PRESTIGE_PROFILE
+from .device_profiles import PRESTIGE_PROFILE, get_profile_by_key
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -83,15 +85,39 @@ async def async_migrate_entry(
     return True
 
 
+@callback
+def _async_remove_retired_entities(hass: HomeAssistant, entry: NapoleonHomeConfigEntry) -> None:
+    """
+    Remove selects that earlier versions created and the grill never let us change.
+
+    Done at setup instead of in a migration so the entry can still be opened by
+    an earlier version if the user rolls back.
+    """
+    registry = er.async_get(hass)
+    for dsn in entry.data.get(CONF_DEVICES, {}):
+        for key in ("tank_unit", "device_model"):
+            entity_id = registry.async_get_entity_id(Platform.SELECT, DOMAIN, f"{dsn}_{key}")
+            if entity_id is not None:
+                registry.async_remove(entity_id)
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: NapoleonHomeConfigEntry,
 ) -> bool:
     """Set up Napoleon Home from a config entry."""
-    coordinators: NapoleonHomeCoordinators = {
-        dsn: NapoleonHomeDataUpdateCoordinator(hass, entry, dsn) for dsn in entry.data.get(CONF_DEVICES, {})
-    }
+    coordinators: NapoleonHomeCoordinators = {}
+    for dsn, device in entry.data.get(CONF_DEVICES, {}).items():
+        profile = get_profile_by_key(device.get(CONF_MODEL, PRESTIGE_PROFILE.key))
+        if not profile.verified_ble_local_control:
+            # Only 1.2.0 betas could add these.
+            LOGGER.warning(
+                "Skipping %s because %s grills are not supported yet", device.get("name", dsn), profile.display_name
+            )
+            continue
+        coordinators[dsn] = NapoleonHomeDataUpdateCoordinator(hass, entry, dsn)
     entry.runtime_data = coordinators
+    _async_remove_retired_entities(hass, entry)
     await asyncio.gather(*(c.async_config_entry_first_refresh() for c in coordinators.values()))
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

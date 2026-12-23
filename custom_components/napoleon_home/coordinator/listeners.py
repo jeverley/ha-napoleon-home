@@ -20,18 +20,20 @@ See _handover/CLAUDE.md — Protocol section.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 import contextlib
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, BleakNotFoundError
 
 from custom_components.napoleon_home.bluetooth import (
     NapoleonHomeAlreadyBondedError,
     NapoleonHomeBLESession,
+    NapoleonHomeDisconnectedError,
     NapoleonHomeNotProvisionedError,
+    NapoleonHomeWriteRejectedError,
 )
 from custom_components.napoleon_home.const import (
     CONF_DEVICES,
@@ -39,16 +41,12 @@ from custom_components.napoleon_home.const import (
     LOGGER,
     MAX_CONNECT_FAILURES,
     POLL_PROPERTY_DELAY_S,
+    PROBE_DISCONNECTED,
     PROP_BSMODE,
-    PROP_DTYPE,
     PROP_TYPE_BOOL,
+    PROP_TYPE_STRING,
 )
-
-# NOTE: gas_tank_configured is Prestige-specific (DTYPE encoding). This mixin
-# is nominally profile-generic (gated on has_gas_tank), but only Prestige is
-# wired end-to-end so far — revisit this import if another profile grows a
-# gas tank with a different DTYPE-like encoding.
-from custom_components.napoleon_home.device_profiles.prestige import gas_tank_configured
+from custom_components.napoleon_home.data import format_target
 from homeassistant.components.bluetooth import (
     BluetoothChange,
     BluetoothScanningMode,
@@ -57,12 +55,12 @@ from homeassistant.components.bluetooth import (
     async_register_callback,
 )
 from homeassistant.core import CALLBACK_TYPE, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 
 if TYPE_CHECKING:
     from custom_components.napoleon_home.data import NapoleonHomeConfigEntry, NapoleonHomeGrillState
-    from custom_components.napoleon_home.device_profiles import DeviceProfile
+    from custom_components.napoleon_home.device_profiles import DeviceProfile, ProbeChannel
     from homeassistant.core import HomeAssistant
 
 
@@ -123,8 +121,7 @@ class NapoleonHomeBLEMixin:
         self._stopping: bool = False
         self._circuit_open: bool = False
         self._bsmode_desired: int = 1
-        self._gas_tank_listeners: list[Callable[[], None]] = []
-        self._gas_tank_added: bool = False
+        self._pushed: set[str] = set()
 
     # Connection state
 
@@ -275,7 +272,13 @@ class NapoleonHomeBLEMixin:
                 self.async_refresh(),
                 f"napoleon_home_initial_poll_{self._mac}",
             )
-            await self._async_apply_post_auth_defaults()
+            # In the background, because a disconnect while this waits for a reply
+            # must be free to start reconnecting.
+            self.config_entry.async_create_background_task(
+                self.hass,
+                self._async_apply_bsmode(),
+                f"napoleon_home_bsmode_{self._mac}",
+            )
 
         except NapoleonHomeNotProvisionedError:
             LOGGER.warning(
@@ -368,13 +371,13 @@ class NapoleonHomeBLEMixin:
         else:
             self._on_disconnect(None)
 
-    async def _async_apply_post_auth_defaults(self) -> None:
-        """Apply desired defaults after authentication without affecting auth success."""
+    async def _async_apply_bsmode(self) -> None:
+        """Write the desired battery saver mode, logging a failure instead of raising it."""
         try:
-            await self._send_msg("Opr", {"n": PROP_BSMODE, "t": PROP_TYPE_BOOL, "v": self._bsmode_desired})
-        except Exception as err:  # noqa: BLE001
+            await self.async_set_property(PROP_BSMODE, PROP_TYPE_BOOL, self._bsmode_desired)
+        except HomeAssistantError as err:
             LOGGER.warning(
-                "Napoleon Home %s: failed to apply post-auth defaults (BSMODE=%s): %s",
+                "Napoleon Home %s: could not set BSMODE=%s: %s",
                 self._mac,
                 self._bsmode_desired,
                 err,
@@ -403,6 +406,10 @@ class NapoleonHomeBLEMixin:
         """
         self._session = None
         self._authenticated = False
+        if self.data is not None:
+            # The app or the grill's own controls can change targets while Home
+            # Assistant is away, and polls may not report them on reconnecting.
+            self.data.target_temps = dict.fromkeys(self.data.target_temps)
         if self.update_interval is not None:
             # Disconnected from an authenticated session — reset so the next reconnect
             # starts with a clean failure count rather than inheriting stale retries.
@@ -422,8 +429,6 @@ class NapoleonHomeBLEMixin:
         if name is not None and value is not None:
             LOGGER.debug("Napoleon Home %s: gpr %s=%r", self._mac, name, value)
             self.data.update_from_property(name, value)
-            if name == PROP_DTYPE:
-                self._resolve_gas_tank_listeners()
             self.async_set_updated_data(self.data)
 
     def _handle_odp(self, msg: dict[str, Any]) -> None:
@@ -449,20 +454,20 @@ class NapoleonHomeBLEMixin:
                 )
                 self.config_entry.async_create_background_task(
                     self.hass,
-                    self._send_msg("Opr", {"n": PROP_BSMODE, "t": PROP_TYPE_BOOL, "v": self._bsmode_desired}),
+                    self._async_apply_bsmode(),
                     f"napoleon_home_bsmode_reassert_{self._mac}",
                 )
                 return
             LOGGER.debug("Napoleon Home %s: push %s=%r (seq=%d)", self._mac, name, value, seq)
+            if value != "":  # Empty target pushes carry no value, so ours still applies.
+                self._pushed.add(name)
             self.data.update_from_property(name, value)
-            if name == PROP_DTYPE:
-                self._resolve_gas_tank_listeners()
             self.async_set_updated_data(self.data)
 
     def _handle_opr(self, msg: dict[str, Any]) -> None:
         """Handle an ``opr`` write-ACK from the grill (logged as debug)."""
         payload: dict[str, Any] = msg.get("p") or {}
-        LOGGER.debug("Napoleon Home %s: opr ack (n=%s)", self._mac, payload.get("n"))
+        LOGGER.debug("Napoleon Home %s: opr ack (n=%s, s=%s)", self._mac, payload.get("n"), msg.get("s"))
 
     def _handle_ukn(self, msg: dict[str, Any]) -> None:
         """Handle a ``ukn`` rejection — the grill received an invalid command."""
@@ -526,7 +531,7 @@ class NapoleonHomeBLEMixin:
                 await asyncio.sleep(POLL_PROPERTY_DELAY_S)
             await self._send_msg("Gpr", {"n": spec.name, "t": spec.type_code})
 
-    async def async_set_property(self, name: str, type_code: int, value: Any) -> None:
+    async def async_set_property(self, name: str, type_code: int, value: Any, *, may_disconnect: bool = False) -> None:
         """
         Write a property value to the grill via an ``Opr`` command.
 
@@ -537,11 +542,56 @@ class NapoleonHomeBLEMixin:
             name: The Ayla property name to set (e.g. ``"TUNIT"``, ``"LCD_OFF"``).
             type_code: The Ayla type code (from ``PROP_TYPE_*`` constants).
             value: The value to set, matching the type indicated by ``type_code``.
+            may_disconnect: Treat a disconnect after sending as success, for
+                commands that turn the grill off.
+
+        Waits for the grill to accept the write before updating state, so a
+        refused change is never shown as if it had worked.
+
+        Raises:
+            HomeAssistantError: The grill is not connected, refused the write, or
+                did not reply.
 
         """
-        await self._send_msg("Opr", {"n": name, "t": type_code, "v": value})
+        session = self._session
+        if session is None or not self.authenticated:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="write_not_connected")
+        self._pushed.discard(name)
+        try:
+            await session.write_property(name, type_code, value)
+        except NapoleonHomeWriteRejectedError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="write_rejected",
+                translation_placeholders={"property": name, "status": str(err.status)},
+            ) from err
+        except NapoleonHomeDisconnectedError as err:
+            if may_disconnect:
+                return
+            # The change may have reached the grill before the connection dropped.
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="write_timeout",
+                translation_placeholders={"property": name},
+            ) from err
+        except TimeoutError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="write_timeout",
+                translation_placeholders={"property": name},
+            ) from err
+        except BleakError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="write_failed",
+                translation_placeholders={"property": name},
+            ) from err
+        # A value the grill pushed while we waited is more reliable than ours.
+        if name not in self._pushed:
+            self.data.update_from_property(name, value)
+            self.async_set_updated_data(self.data)
 
-    async def async_set_property_by_concept(self, concept: str, value: Any) -> None:
+    async def async_set_property_by_concept(self, concept: str, value: Any, *, may_disconnect: bool = False) -> None:
         """
         Write a property value identified by its profile concept name.
 
@@ -553,51 +603,24 @@ class NapoleonHomeBLEMixin:
             concept: The profile-level concept key (e.g. ``"temperature_unit"``,
                 ``"gas_unit"``) — see the active DeviceProfile's ``properties`` map.
             value: The value to set, matching the concept's Ayla type code.
+            may_disconnect: Treat a disconnect after sending as success.
 
         """
         spec = self.profile.properties[concept]
-        await self.async_set_property(spec.name, spec.type_code, value)
+        await self.async_set_property(spec.name, spec.type_code, value, may_disconnect=may_disconnect)
 
-    def async_add_gas_tank_listener(self, add_entities: Callable[[], None]) -> None:
+    async def async_set_target(self, channel: ProbeChannel, celsius: float | None) -> None:
         """
-        Register a callback to run once this grill resolves to a portable propane tank.
+        Set a probe's target temperature, or clear it when ``celsius`` is None.
 
-        Tank entities (weight, calibration, unit, tank name) can only legitimately
-        exist for a propane installation, and DTYPE — the property that tells us
-        that — arrives asynchronously after platform setup, not before it. Rather
-        than creating those entities unconditionally and hiding them via
-        ``available``, platforms register a callback here that creates them the
-        first time DTYPE resolves to propane.
-
-        Calls back immediately if DTYPE has already resolved to propane (e.g. it
-        arrived before this platform finished setup). Never fires for profiles
-        without a gas tank, or once DTYPE resolves to a fixed natural-gas
-        installation — those grills never get tank entities created.
-
-        Args:
-            add_entities: Called with no arguments once DTYPE resolves to propane.
-
+        Prestige models take targets as JSON text, so a plain number is only
+        sent to models whose target property is numeric.
         """
-        if not self.profile.capabilities.has_gas_tank:
+        if channel.target is None:
             return
-        if gas_tank_configured(self.data.dtype):
-            add_entities()
-            return
-        self._gas_tank_listeners.append(add_entities)
-
-    def _resolve_gas_tank_listeners(self) -> None:
-        """Fire and clear any pending gas-tank listeners once DTYPE resolves to propane."""
-        if self._gas_tank_added or not gas_tank_configured(self.data.dtype):
-            return
-        self._gas_tank_added = True
-        listeners, self._gas_tank_listeners = self._gas_tank_listeners, []
-        for add_entities in listeners:
-            add_entities()
-
-    async def async_set_bsmode(self, value: int) -> None:
-        """Write BSMODE and persist as the desired value so re-assert logic uses it."""
-        self._bsmode_desired = value
-        await self._send_msg("Opr", {"n": PROP_BSMODE, "t": PROP_TYPE_BOOL, "v": value})
+        temperature = PROBE_DISCONNECTED if celsius is None else celsius
+        value = format_target(temperature) if channel.target.type_code == PROP_TYPE_STRING else temperature
+        await self.async_set_property(channel.target.name, channel.target.type_code, value)
 
     async def _shutdown_ble(self) -> None:
         """

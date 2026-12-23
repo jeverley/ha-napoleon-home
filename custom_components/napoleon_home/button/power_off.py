@@ -33,4 +33,4 @@ class NapoleonHomePowerOffButton(ButtonEntity, NapoleonHomeEntity):
 
     async def async_press(self) -> None:
         """Send the power-off command to the grill."""
-        await self.coordinator.async_set_property_by_concept("power_off", 1)
+        await self.coordinator.async_set_property_by_concept("power_off", 1, may_disconnect=True)

@@ -18,11 +18,7 @@ if TYPE_CHECKING:
 
 
 def build_entity_descriptions() -> tuple[SensorEntityDescription, ...]:
-    """Build the tank weight sensor description.
-
-    Only ever called once a grill resolves to a portable propane tank — see
-    ``NapoleonHomeDataUpdateCoordinator.async_add_gas_tank_listener``.
-    """
+    """Build the tank weight sensor description."""
     return (
         SensorEntityDescription(
             key="tank_weight",
@@ -64,11 +60,7 @@ def build_debug_entity_descriptions() -> tuple[NapoleonHomeTankDebugSensorEntity
 
 
 def build_gas_tank_name_entity_descriptions() -> tuple[NapoleonHomeTankDebugSensorEntityDescription, ...]:
-    """Build the gas tank name debug sensor description.
-
-    Only ever called once a grill resolves to a portable propane tank — see
-    ``NapoleonHomeDataUpdateCoordinator.async_add_gas_tank_listener``.
-    """
+    """Build the gas tank name debug sensor description."""
     return (
         NapoleonHomeTankDebugSensorEntityDescription(
             key="gas_tank_name",

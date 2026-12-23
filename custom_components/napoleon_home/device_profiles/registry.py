@@ -3,7 +3,8 @@
 Central lookup from a detected Ayla ``oem_model`` (or, as a last resort, an
 advertised BLE name prefix) to the matching ``DeviceProfile``. Adding support
 for a new grill model is a matter of building its profile module and
-registering it in ``_PROFILES`` below — nothing else in this module changes.
+registering it in ``_PROFILES`` below. It is only offered to users once
+``verified_ble_local_control`` is set, after testing on real hardware.
 """
 
 from __future__ import annotations
@@ -17,18 +18,19 @@ from custom_components.napoleon_home.device_profiles.prestige_pro import PRESTIG
 _PROFILES: tuple[DeviceProfile, ...] = (PRESTIGE_PROFILE, PRESTIGE_PRO_PROFILE, ELECTRIC_GRILL_PROFILE)
 
 _BY_KEY: dict[str, DeviceProfile] = {profile.key: profile for profile in _PROFILES}
+_SUPPORTED: tuple[DeviceProfile, ...] = tuple(p for p in _PROFILES if p.verified_ble_local_control)
 _BY_OEM_MODEL: dict[str, DeviceProfile] = {
-    oem_model: profile for profile in _PROFILES for oem_model in profile.oem_models
+    oem_model: profile for profile in _SUPPORTED for oem_model in profile.oem_models
 }
 
 SUPPORTED_OEM_MODELS: frozenset[str] = frozenset(_BY_OEM_MODEL)
 
-# Advertised BLE local-name prefixes across all registered (grill) profiles —
+# Advertised BLE local-name prefixes across all supported profiles —
 # a narrower subset of const.NAPOLEON_NAME_PREFIXES, which also matches
 # non-grill Napoleon devices (fireplaces, thermostats, accessories) this
 # integration doesn't support yet.
 DEVICE_BLE_NAME_PREFIXES: tuple[str, ...] = tuple(
-    prefix for profile in _PROFILES for prefix in profile.ble_name_prefixes
+    prefix for profile in _SUPPORTED for prefix in profile.ble_name_prefixes
 )
 
 
@@ -58,7 +60,7 @@ def resolve_profile(oem_model: str | None, ble_name: str | None = None) -> Devic
     if oem_model is not None and oem_model in _BY_OEM_MODEL:
         return _BY_OEM_MODEL[oem_model]
     if ble_name:
-        for profile in _PROFILES:
+        for profile in _SUPPORTED:
             if ble_name.startswith(profile.ble_name_prefixes):
                 return profile
     LOGGER.warning(

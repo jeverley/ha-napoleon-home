@@ -41,6 +41,6 @@ def build_device_info(coordinator: NapoleonHomeDataUpdateCoordinator) -> DeviceI
         identifiers={(DOMAIN, coordinator.dsn)},
         name=device_data["name"],
         manufacturer=MANUFACTURER,
-        model=coordinator.profile.display_name,
+        model=coordinator.model_name,
         serial_number=coordinator.dsn,
     )

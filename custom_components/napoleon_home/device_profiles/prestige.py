@@ -10,8 +10,6 @@ and entity descriptions.
 
 from __future__ import annotations
 
-import enum
-
 from custom_components.napoleon_home.const import (
     AYLA_OEM_MODEL_PRESTIGE,
     AYLA_OEM_MODEL_PRESTIGE_EU,
@@ -43,52 +41,11 @@ from custom_components.napoleon_home.const import (
 from custom_components.napoleon_home.device_profiles.models import (
     DeviceCapabilities,
     DeviceProfile,
+    FuelType,
+    GasModel,
     ProbeChannel,
     PropertySpec,
 )
-
-
-class FuelType(enum.IntEnum):
-    """Prestige-specific fuel type and model size, from the DTYPE property.
-
-    DTYPE packs two independent selectors into a single data point: fuel
-    type (propane vs natural gas) and grill model size (500 vs 665). Natural
-    gas is plumbed to a fixed line and has no portable tank to weigh. Values
-    and their meaning are specific to Prestige — other profiles with a
-    DTYPE-like property are not guaranteed to use the same encoding.
-    """
-
-    PROPANE_500 = 1
-    PROPANE_665 = 2
-    NATURAL_GAS_500 = 3
-    NATURAL_GAS_665 = 4
-
-    @property
-    def is_propane(self) -> bool:
-        """Return True if this fuel type has a portable tank to weigh."""
-        return self <= FuelType.PROPANE_665
-
-    @property
-    def model_size(self) -> int:
-        """Return the grill model size encoded alongside fuel type (500 or 665)."""
-        return 500 if self in (FuelType.PROPANE_500, FuelType.NATURAL_GAS_500) else 665
-
-
-def gas_tank_configured(dtype: int | None) -> bool:
-    """Return True if a Prestige grill with this raw DTYPE value has a portable propane tank.
-
-    Returns False for None (not yet polled) or any value outside the known
-    presets — better for tank entities to stay unavailable briefly than to
-    assume propane and risk showing a natural gas installation an incorrect
-    reading.
-    """
-    if dtype is None:
-        return False
-    try:
-        return FuelType(dtype).is_propane
-    except ValueError:
-        return False
-
 
 _STAT = PropertySpec(name=PROP_PRB_STAT, type_code=PROP_TYPE_INT)
 
@@ -103,7 +60,7 @@ PRESTIGE_PROFILE = DeviceProfile(
             id=1,
             label="Probe 1",
             temp=PropertySpec(name=PROP_PRB_TEMPS[0], type_code=PROP_TYPE_DECIMAL),
-            target=PropertySpec(name=PROP_TGT_TEMPS[0], type_code=PROP_TYPE_DECIMAL),
+            target=PropertySpec(name=PROP_TGT_TEMPS[0], type_code=PROP_TYPE_STRING),
             connected_bit=0,
             stat_property=_STAT,
         ),
@@ -111,7 +68,7 @@ PRESTIGE_PROFILE = DeviceProfile(
             id=2,
             label="Probe 2",
             temp=PropertySpec(name=PROP_PRB_TEMPS[1], type_code=PROP_TYPE_DECIMAL),
-            target=PropertySpec(name=PROP_TGT_TEMPS[1], type_code=PROP_TYPE_DECIMAL),
+            target=PropertySpec(name=PROP_TGT_TEMPS[1], type_code=PROP_TYPE_STRING),
             connected_bit=1,
             stat_property=_STAT,
         ),
@@ -119,7 +76,7 @@ PRESTIGE_PROFILE = DeviceProfile(
             id=3,
             label="Probe 3",
             temp=PropertySpec(name=PROP_PRB_TEMPS[2], type_code=PROP_TYPE_DECIMAL),
-            target=PropertySpec(name=PROP_TGT_TEMPS[2], type_code=PROP_TYPE_DECIMAL),
+            target=PropertySpec(name=PROP_TGT_TEMPS[2], type_code=PROP_TYPE_STRING),
             connected_bit=2,
             stat_property=_STAT,
         ),
@@ -129,7 +86,7 @@ PRESTIGE_PROFILE = DeviceProfile(
             id=4,
             label="Grill",
             temp=PropertySpec(name=PROP_PRB_TEMPS[3], type_code=PROP_TYPE_DECIMAL),
-            target=PropertySpec(name=PROP_TGT_TEMPS[3], type_code=PROP_TYPE_DECIMAL),
+            target=PropertySpec(name=PROP_TGT_TEMPS[3], type_code=PROP_TYPE_STRING),
             connected_bit=None,
             stat_property=None,
             is_grill_channel=True,
@@ -161,5 +118,11 @@ PRESTIGE_PROFILE = DeviceProfile(
         "battery_low_alert": PropertySpec(name=PROP_BATTERY_LOW_ALERT, type_code=PROP_TYPE_BOOL),
         "tank_weight": PropertySpec(name=PROP_TNK_WT, type_code=PROP_TYPE_DECIMAL),
         "firmware_version": PropertySpec(name=PROP_VERSION, type_code=PROP_TYPE_STRING),
+    },
+    gas_models={
+        1: GasModel(fuel_type=FuelType.PROPANE, size=500),
+        2: GasModel(fuel_type=FuelType.PROPANE, size=665),
+        3: GasModel(fuel_type=FuelType.NATURAL_GAS, size=500),
+        4: GasModel(fuel_type=FuelType.NATURAL_GAS, size=665),
     },
 )

@@ -18,6 +18,8 @@ from custom_components.napoleon_home.config_flow_handler.schemas import CONF_POL
 from custom_components.napoleon_home.const import (
     CONF_BT_MAC,
     CONF_DEVICES,
+    CONF_DTYPE,
+    CONF_FUEL_TYPE,
     CONF_LOCAL_KEY,
     CONF_MODEL,
     DOMAIN,
@@ -26,7 +28,7 @@ from custom_components.napoleon_home.const import (
 )
 from custom_components.napoleon_home.coordinator.listeners import NapoleonHomeBLEMixin
 from custom_components.napoleon_home.data import NapoleonHomeGrillState
-from custom_components.napoleon_home.device_profiles import PRESTIGE_PROFILE, get_profile_by_key
+from custom_components.napoleon_home.device_profiles import PRESTIGE_PROFILE, FuelType, GasModel, get_profile_by_key
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 if TYPE_CHECKING:
@@ -107,6 +109,37 @@ class NapoleonHomeDataUpdateCoordinator(DataUpdateCoordinator[NapoleonHomeGrillS
         return self._profile
 
     @property
+    def fuel_type(self) -> FuelType | None:
+        """Return the fuel type, preferring the user's choice over DTYPE.
+
+        Some grills refuse to report DTYPE over Bluetooth, so it may only be
+        known from the cloud or from the user.
+        """
+        if override := self.device_data.get(CONF_FUEL_TYPE):
+            return FuelType(override)
+        gas_model = self._gas_model(self.data.dtype)
+        return gas_model.fuel_type if gas_model else None
+
+    @property
+    def has_gas_tank(self) -> bool:
+        """Return whether to offer tank entities.
+
+        An unknown fuel type counts as propane, so nobody loses entities just
+        because their grill won't report it.
+        """
+        return self.profile.capabilities.has_gas_tank and self.fuel_type is not FuelType.NATURAL_GAS
+
+    def _gas_model(self, dtype: int | None) -> GasModel | None:
+        """Return what a DTYPE value means on this model, or None if unknown."""
+        return None if dtype is None else self.profile.gas_models.get(dtype)
+
+    @property
+    def model_name(self) -> str:
+        """Return the model name, with the grill size when DTYPE is known."""
+        gas_model = self._gas_model(self.device_data.get(CONF_DTYPE))
+        return f"{self.profile.display_name} {gas_model.size}" if gas_model else self.profile.display_name
+
+    @property
     def mac(self) -> str:
         """Return the BLE MAC address (lower-case) for this grill."""
         return self._device_mac
@@ -121,7 +154,7 @@ class NapoleonHomeDataUpdateCoordinator(DataUpdateCoordinator[NapoleonHomeGrillS
         This method is called automatically by Home Assistant during
         ``async_config_entry_first_refresh``.
         """
-        self.data = NapoleonHomeGrillState()
+        self.data = NapoleonHomeGrillState(dtype=self.device_data.get(CONF_DTYPE))
         self._register_bt_callback()
         LOGGER.debug("Coordinator setup complete for Napoleon Home %s", self._device_mac)
 

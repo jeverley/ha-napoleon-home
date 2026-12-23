@@ -13,6 +13,8 @@ from custom_components.napoleon_home.device_profiles.electric_grill import ELECT
 from custom_components.napoleon_home.device_profiles.models import (
     DeviceCapabilities,
     DeviceProfile,
+    FuelType,
+    GasModel,
     ProbeChannel,
     PropertySpec,
 )
@@ -33,6 +35,8 @@ __all__ = [
     "SUPPORTED_OEM_MODELS",
     "DeviceCapabilities",
     "DeviceProfile",
+    "FuelType",
+    "GasModel",
     "ProbeChannel",
     "PropertySpec",
     "get_profile_by_key",

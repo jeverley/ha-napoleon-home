@@ -16,6 +16,7 @@ https://developers.home-assistant.io/docs/config_entries_index
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from typing import TYPE_CHECKING, Any
 
 from custom_components.napoleon_home.const import (
@@ -51,6 +52,26 @@ type NapoleonHomeCoordinators = dict[str, "NapoleonHomeDataUpdateCoordinator"]
 type NapoleonHomeConfigEntry = ConfigEntry[NapoleonHomeCoordinators]
 
 
+def format_target(celsius: float) -> str:
+    """Return a target temperature in the JSON text format the Napoleon app writes."""
+    return json.dumps({"ptr": [float(celsius)]}, separators=(",", ":"))
+
+
+def parse_target(value: Any) -> float | None:
+    """Return the target temperature in Celsius, or None if no target is set.
+
+    Accepts the app's ``{"ptr": [low, high]}`` text as well as plain numbers. Only
+    the first temperature is used when the app has set a range.
+    """
+    try:
+        if isinstance(value, str) and value.lstrip().startswith("{"):
+            value = json.loads(value)["ptr"][0]
+        target = float(value)
+    except ValueError, TypeError, KeyError, IndexError:
+        return None
+    return target if 0 < target < PROBE_DISCONNECTED else None
+
+
 @dataclass
 class NapoleonHomeGrillState:
     """Snapshot of all polled grill properties.
@@ -70,7 +91,7 @@ class NapoleonHomeGrillState:
         lcd_off: Knob backlights off state — True = off.
         brt_lvl: Display brightness level (1=low, 3=mid, 5=high). None if not yet polled.
         auto_t_out: Auto shutoff timeout in hours (1–24). None if not yet polled.
-        gs_unt: Gas unit — 0 = kg, 1 = lbs.
+        gs_unt: Gas unit — 0 = kg, 1 = lbs. None until the grill reports it.
         probe_temps: Current probe temperatures in Celsius, keyed by probe number
             (1–4). None = not yet received.
         probe_stat: Probe connected state bitmask (bit 0 = probe 1, bit 3 = probe 4).
@@ -88,9 +109,9 @@ class NapoleonHomeGrillState:
         region: Grill region code. None if not yet polled.
         country: Grill country code. None if not yet polled.
         gas_tank_name: Configured gas tank name. None if not yet polled.
-        dtype: Raw DTYPE value as reported by the grill. None if not yet
-            polled. Interpretation is profile-specific — see e.g.
-            device_profiles.prestige.FuelType for what this means on Prestige.
+        dtype: Raw DTYPE value, first from the cloud at setup and then from the
+            grill if it answers the poll. None if neither has provided it. Its
+            meaning depends on the model, see DeviceProfile.gas_models.
         firmware_version: Grill firmware version string. None if not yet polled.
 
     """
@@ -101,7 +122,7 @@ class NapoleonHomeGrillState:
     lcd_off: bool = False
     brt_lvl: int | None = None
     auto_t_out: int | None = None
-    gs_unt: int = 0
+    gs_unt: int | None = None
     dtype: int | None = None
 
     # Probe temperatures, always Celsius (None = not yet received)
@@ -212,4 +233,8 @@ class NapoleonHomeGrillState:
             self.probe_temps[probe] = float(value) if value != "" else None
         elif name in PROP_TGT_TEMPS:
             probe = PROP_TGT_TEMPS.index(name) + 1
-            self.target_temps[probe] = float(value) if value != "" else None
+            # Some firmware answers polls with an empty string while a target is
+            # active, so keep the last confirmed value.
+            if value == "":
+                return
+            self.target_temps[probe] = parse_target(value)

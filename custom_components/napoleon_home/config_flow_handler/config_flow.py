@@ -70,6 +70,7 @@ from custom_components.napoleon_home.const import (
     CONF_ACCESS_TOKEN,
     CONF_BT_MAC,
     CONF_DEVICES,
+    CONF_DTYPE,
     CONF_LOCAL_KEY,
     CONF_LOCAL_KEY_ID,
     CONF_MODEL,
@@ -81,7 +82,9 @@ from custom_components.napoleon_home.const import (
 )
 from custom_components.napoleon_home.device_profiles import (
     DEVICE_BLE_NAME_PREFIXES,
+    PRESTIGE_PROFILE,
     SUPPORTED_OEM_MODELS,
+    get_profile_by_key,
     resolve_profile,
 )
 from homeassistant import config_entries
@@ -212,9 +215,7 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             The options flow instance.
 
         """
-        from custom_components.napoleon_home.config_flow_handler.options_flow import (  # noqa: PLC0415
-            NapoleonHomeOptionsFlow,
-        )
+        from custom_components.napoleon_home.config_flow_handler.options_flow import NapoleonHomeOptionsFlow  # noqa: PLC0415
 
         return NapoleonHomeOptionsFlow()
 
@@ -633,7 +634,7 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             LOGGER.debug("Napoleon Home: key_retrieval attempting dsn=%s name=%s", dsn, device_name)
             try:
                 local_key, local_key_id = await client.async_fetch_key(access_token, dsn)
-                return await self._async_finish(dsn, device_name, oem_model, local_key, local_key_id), {}
+                return await self._async_finish(dsn, device_name, oem_model, local_key, local_key_id, client=client), {}
             except NapoleonHomeNotProvisionedError:
                 raise
             except ConfigEntryAuthFailed:
@@ -652,7 +653,8 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 LOGGER.exception("Unexpected exception finalising Napoleon Home setup")
                 errors["base"] = "unknown"
                 break
-        errors["base"] = "ble_key_rejected" if key_rejected else "no_devices_found"
+        # Keep the error that ended the loop, if one did.
+        errors.setdefault("base", "ble_key_rejected" if key_rejected else "no_devices_found")
         return None, errors
 
     async def _async_finish(
@@ -662,6 +664,8 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         oem_model: str,
         local_key: str,
         local_key_id: int,
+        *,
+        client: NapoleonHomeApiClient,
     ) -> config_entries.ConfigFlowResult:
         """
         Validate the local key via BLE and create or update the hub entry.
@@ -678,6 +682,7 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 from earlier in the flow, if any).
             local_key: Ayla local key for BLE authentication.
             local_key_id: Ayla local key ID stored alongside the key.
+            client: Ayla client, used to read the grill's fuel type.
 
         Returns:
             A create-entry result or an abort result.
@@ -758,6 +763,7 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_LOCAL_KEY_ID: local_key_id,
             CONF_MODEL: profile.key,
             CONF_OEM_MODEL: oem_model,
+            CONF_DTYPE: await client.async_fetch_dtype(self._access_token, dsn) if profile.gas_models else None,
             "name": title,
         }
 
@@ -893,6 +899,11 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_LOCAL_KEY: local_key,
                         CONF_LOCAL_KEY_ID: local_key_id,
                     }
+                    if get_profile_by_key(devices[dsn].get(CONF_MODEL, PRESTIGE_PROFILE.key)).gas_models:
+                        # Keep the stored value if the cloud can't be read this time.
+                        dtype = await client.async_fetch_dtype(access_token, dsn)
+                        if dtype is not None:
+                            updated_devices[dsn][CONF_DTYPE] = dtype
                 return self.async_update_reload_and_abort(
                     reauth_entry,
                     data_updates={

@@ -54,5 +54,3 @@ class NapoleonHomeDisplayBrightnessSelect(SelectEntity, NapoleonHomeEntity):
         """Set the display brightness on the grill."""
         value = _WRITE_OPTIONS[option]
         await self.coordinator.async_set_property_by_concept("display_brightness", value)
-        self.coordinator.data.brt_lvl = value
-        self.coordinator.async_set_updated_data(self.coordinator.data)

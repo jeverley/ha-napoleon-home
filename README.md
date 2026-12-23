@@ -15,7 +15,7 @@ A Home Assistant integration for **Napoleon Prestige grills**, providing direct 
 - **Multiple grills** — add as many grills as you like under a single account
 - **Probe and grill temperatures** — monitor Probe 1–3 plus grill temperature with configurable targets
 - **Gas tank weight** — track remaining gas level
-- **Grill controls** — knob lights, display brightness, battery saver mode, temperature and tank units
+- **Grill controls** — knob lights, display brightness and temperature unit
 - **Power off** — remotely power off the grill from Home Assistant
 
 ## Entities
@@ -31,6 +31,7 @@ Each configured grill exposes the following entities.
 | `number` | Probe 1–3 + Grill target | Alert threshold per channel   |
 | `light`  | Knob lights              | Illuminated knob rings on/off |
 | `button` | Power off                | Remotely power off the grill  |
+| `button` | Clear target             | Clears one channel's target   |
 
 **Configuration** entities appear in the device's configuration section:
 
@@ -40,7 +41,6 @@ Each configured grill exposes the following entities.
 | `number` | Empty tank weight  | Gas calibration: empty tank weight       |
 | `number` | Full tank weight   | Gas calibration: full tank weight        |
 | `select` | Temperature unit   | Celsius or Fahrenheit                    |
-| `select` | Tank unit          | Kilograms or pounds                      |
 | `select` | Display brightness | Low, Medium, or High                     |
 
 **Diagnostic** entities appear in the device's diagnostic section:
@@ -51,6 +51,9 @@ Each configured grill exposes the following entities.
 | `binary_sensor` | Battery saver mode | Display battery saver mode                      |
 | `sensor`        | Battery            | Controller battery level                        |
 | `sensor`        | Firmware           | Grill firmware version                          |
+| `binary_sensor` | Tank calibrated    | Whether the grill has a valid tank reading      |
+| `sensor`        | Fuel type          | Propane or natural gas                          |
+| `sensor`        | Tank unit          | Weight unit chosen on the grill                 |
 | `sensor`        | Tank name          | Ayla-registered tank type (disabled by default) |
 | `sensor`        | Region             | Grill region setting (disabled by default)      |
 | `sensor`        | Country            | Grill country setting (disabled by default)     |
@@ -101,7 +104,15 @@ After setup, click **Configure** on the integration to adjust:
 | ------------- | ------- | ------------------------------------------- |
 | Poll interval | 30 s    | How often to request a full property update |
 
+### Fuel type
+
+The fuel type is read from your Napoleon account when you add a grill or sign in again. Tank entities are left out for grills that run on natural gas. If the fuel type shows as unknown, click **Configure**, then **Fuel type**, and choose it yourself.
+
 ## Troubleshooting
+
+### A change fails with an error
+
+Home Assistant waits for the grill to accept each change and shows an error if it refuses, does not reply, or is not connected. The control keeps its old value. If the grill did not reply, check its display, as the change may still have been made.
 
 ### Grill not discovered automatically
 

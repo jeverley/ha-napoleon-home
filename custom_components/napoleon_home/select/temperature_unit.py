@@ -46,5 +46,3 @@ class NapoleonHomeTempUnitSelect(SelectEntity, NapoleonHomeEntity):
         """Set the temperature unit on the grill."""
         value = _OPTIONS_INV[option]
         await self.coordinator.async_set_property_by_concept("temperature_unit", value)
-        self.coordinator.data.tunit = value
-        self.coordinator.async_set_updated_data(self.coordinator.data)

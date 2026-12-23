@@ -13,11 +13,7 @@ if TYPE_CHECKING:
 
 
 def build_entity_descriptions() -> tuple[BinarySensorEntityDescription, ...]:
-    """Build the tank calibrated binary sensor description.
-
-    Only ever called once a grill resolves to a portable propane tank — see
-    ``NapoleonHomeDataUpdateCoordinator.async_add_gas_tank_listener``.
-    """
+    """Build the tank calibrated binary sensor description."""
     return (
         BinarySensorEntityDescription(
             key="tank_calibrated",

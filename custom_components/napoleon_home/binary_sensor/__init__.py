@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from custom_components.napoleon_home.const import PARALLEL_UPDATES as PARALLEL_UPDATES
@@ -18,7 +17,6 @@ from .tank_calibrated import (
 )
 
 if TYPE_CHECKING:
-    from custom_components.napoleon_home.coordinator import NapoleonHomeDataUpdateCoordinator
     from custom_components.napoleon_home.data import NapoleonHomeConfigEntry
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -47,21 +45,8 @@ async def async_setup_entry(
                 for entity_description in DISPLAY_POWER_SAVE_DESCRIPTIONS
             ),
         )
-        coordinator.async_add_gas_tank_listener(
-            _make_gas_tank_binary_sensor_adder(coordinator, async_add_entities),
-        )
-
-
-def _make_gas_tank_binary_sensor_adder(
-    coordinator: NapoleonHomeDataUpdateCoordinator,
-    async_add_entities: AddConfigEntryEntitiesCallback,
-) -> Callable[[], None]:
-    """Return a callback that adds the tank calibrated binary sensor."""
-
-    def _add_entities() -> None:
-        async_add_entities(
-            NapoleonHomeTankCalibratedBinarySensor(coordinator=coordinator, entity_description=entity_description)
-            for entity_description in build_tank_calibrated_descriptions()
-        )
-
-    return _add_entities
+        if coordinator.has_gas_tank:
+            async_add_entities(
+                NapoleonHomeTankCalibratedBinarySensor(coordinator=coordinator, entity_description=entity_description)
+                for entity_description in build_tank_calibrated_descriptions()
+            )

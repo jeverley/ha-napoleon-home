@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from custom_components.napoleon_home.entity import NapoleonHomeEntity
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
 from homeassistant.const import UnitOfTemperature
-from homeassistant.util.unit_conversion import TemperatureConverter
 
 if TYPE_CHECKING:
     from custom_components.napoleon_home.coordinator import NapoleonHomeDataUpdateCoordinator
@@ -40,6 +39,7 @@ def build_entity_descriptions(profile: DeviceProfile) -> tuple[NapoleonHomeProbe
             translation_key="grill" if probe.is_grill_channel else f"probe_{probe.id}",
             device_class=SensorDeviceClass.TEMPERATURE,
             state_class=SensorStateClass.MEASUREMENT,
+            native_unit_of_measurement=UnitOfTemperature.CELSIUS,
             probe_id=probe.id,
         )
         for probe in profile.probes
@@ -51,9 +51,9 @@ class NapoleonHomeProbeTempSensor(SensorEntity, NapoleonHomeEntity):
     """
     Temperature sensor for a single Napoleon Home probe.
 
-    Reports the current probe temperature in the unit selected on the grill
-    (Celsius or Fahrenheit per the ``TUNIT`` property). Returns ``None`` when
-    the probe is not connected or has not yet been polled.
+    The grill reports Celsius whatever unit it displays, so Home Assistant
+    converts it to the user's preferred unit. Returns ``None`` when the probe is
+    not connected or has not yet been polled.
 
     """
 
@@ -75,23 +75,9 @@ class NapoleonHomeProbeTempSensor(SensorEntity, NapoleonHomeEntity):
         super().__init__(coordinator, entity_description)
 
     @property
-    def native_unit_of_measurement(self) -> str:
-        """Return the temperature unit matching the grill's current TUNIT setting."""
-        return UnitOfTemperature.CELSIUS if self.coordinator.data.tunit == 0 else UnitOfTemperature.FAHRENHEIT
-
-    @property
     def native_value(self) -> float | None:
-        """Return the current probe temperature, or None if unavailable.
-
-        The grill always reports probe temperatures in Celsius; convert to
-        Fahrenheit when that's the grill's configured display unit.
-        """
-        temp_c = self.coordinator.data.probe_temp(self.entity_description.probe_id)
-        if temp_c is None:
-            return None
-        if self.coordinator.data.tunit == 1:
-            return TemperatureConverter.convert(temp_c, UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT)
-        return temp_c
+        """Return the current probe temperature, or None if unavailable."""
+        return self.coordinator.data.probe_temp(self.entity_description.probe_id)
 
     @property
     def _always_available(self) -> bool:

@@ -32,6 +32,7 @@ OEM_MODEL_UUID = (
 
 # Auth
 AUTH_USER = "android.user@email.com"
+BLE_STATUS_GENERAL_FAILURE = 1
 BLE_AUTH_STATUS_REJECTED = 4  # s:4 on oac t:2 — wrong HMAC / rotated key
 BLE_AUTH_STATUS_NOT_PROVISIONED = 6  # s:6 on oac t:1 — grill not provisioned via Napoleon app
 
@@ -45,9 +46,12 @@ CONF_BT_MAC = "bt_mac_address"
 CONF_DSN = "dsn"
 CONF_MODEL = "model"
 CONF_OEM_MODEL = "oem_model"
+CONF_DTYPE = "dtype"  # DTYPE value read from the Ayla cloud at setup or reauth
+CONF_FUEL_TYPE = "fuel_type"  # Manual choice, overrides anything the grill or cloud reports
 
 # Timings (seconds)
 AUTH_TIMEOUT = 15
+WRITE_TIMEOUT = 10  # Same limit as the Napoleon app
 MAX_CONNECT_FAILURES = 5
 POLL_INTERVAL_S = 30
 POLL_PROPERTY_DELAY_S = 0.05

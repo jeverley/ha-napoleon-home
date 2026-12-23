@@ -6,9 +6,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from custom_components.napoleon_home.entity import NapoleonHomeEntity
-from homeassistant.components.number import NumberEntity, NumberEntityDescription, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberEntityDescription, NumberMode
 from homeassistant.const import UnitOfTemperature
-from homeassistant.util.unit_conversion import TemperatureConverter
 
 if TYPE_CHECKING:
     from custom_components.napoleon_home.coordinator import NapoleonHomeDataUpdateCoordinator
@@ -35,6 +34,10 @@ def build_entity_descriptions(profile: DeviceProfile) -> tuple[NapoleonHomeTarge
             key="grill_target" if probe.is_grill_channel else f"probe_{probe.id}_target",
             translation_key="grill_target" if probe.is_grill_channel else f"probe_{probe.id}_target",
             mode=NumberMode.BOX,
+            device_class=NumberDeviceClass.TEMPERATURE,
+            native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+            native_min_value=40.0,
+            native_max_value=380.0,
             native_step=1.0,
             probe_id=probe.id,
         )
@@ -46,8 +49,8 @@ def build_entity_descriptions(profile: DeviceProfile) -> tuple[NapoleonHomeTarge
 class NapoleonHomeTargetTempNumber(NumberEntity, NapoleonHomeEntity):
     """Number entity for setting a target temperature on a Napoleon Home probe.
 
-    The native unit and min/max range adjust dynamically to match the grill's
-    current temperature unit setting (TUNIT: 0 = Celsius, 1 = Fahrenheit).
+    The grill takes targets in Celsius whatever unit it displays, so Home
+    Assistant converts them to the user's preferred unit.
 
     """
 
@@ -68,37 +71,9 @@ class NapoleonHomeTargetTempNumber(NumberEntity, NapoleonHomeEntity):
         return channel.connected_bit is None
 
     @property
-    def native_unit_of_measurement(self) -> str:
-        """Return the temperature unit matching the grill's current TUNIT setting."""
-        return UnitOfTemperature.CELSIUS if self.coordinator.data.tunit == 0 else UnitOfTemperature.FAHRENHEIT
-
-    @property
-    def native_min_value(self) -> float:
-        """Return the minimum settable temperature in the current unit (40-380 °C range)."""
-        if self.coordinator.data.tunit == 1:
-            return TemperatureConverter.convert(40.0, UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT)
-        return 40.0
-
-    @property
-    def native_max_value(self) -> float:
-        """Return the maximum settable temperature in the current unit (40-380 °C range)."""
-        if self.coordinator.data.tunit == 1:
-            return TemperatureConverter.convert(380.0, UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT)
-        return 380.0
-
-    @property
     def native_value(self) -> float | None:
-        """Return the current target temperature, or None if not yet received.
-
-        The grill always reports target temperatures in Celsius; convert to
-        Fahrenheit when that's the grill's configured display unit.
-        """
-        temp_c = self.coordinator.data.target_temps.get(self.entity_description.probe_id)
-        if temp_c is None:
-            return None
-        if self.coordinator.data.tunit == 1:
-            return TemperatureConverter.convert(temp_c, UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT)
-        return temp_c
+        """Return the target temperature, or None if no target is set or known."""
+        return self.coordinator.data.target_temps.get(self.entity_description.probe_id)
 
     @property
     def available(self) -> bool:
@@ -123,15 +98,6 @@ class NapoleonHomeTargetTempNumber(NumberEntity, NapoleonHomeEntity):
         return "mdi:thermometer-probe" if self.available else "mdi:thermometer-probe-off"
 
     async def async_set_native_value(self, value: float) -> None:
-        """Set the target temperature for this probe on the grill.
-
-        ``value`` arrives in the currently displayed unit (°C or °F per
-        TUNIT); the grill always accepts target temperatures in Celsius.
-        """
+        """Set the target temperature for this probe on the grill."""
         channel = next(p for p in self.coordinator.profile.probes if p.id == self.entity_description.probe_id)
-        spec = channel.target
-        if spec is None:
-            return
-        if self.coordinator.data.tunit == 1:
-            value = TemperatureConverter.convert(value, UnitOfTemperature.FAHRENHEIT, UnitOfTemperature.CELSIUS)
-        await self.coordinator.async_set_property(spec.name, spec.type_code, value)
+        await self.coordinator.async_set_target(channel, value)

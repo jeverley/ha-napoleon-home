@@ -22,7 +22,9 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from custom_components.napoleon_home.bluetooth.errors import (
     NapoleonHomeAlreadyBondedError,
+    NapoleonHomeDisconnectedError,
     NapoleonHomeNotProvisionedError,
+    NapoleonHomeWriteRejectedError,
 )
 from custom_components.napoleon_home.bluetooth.protocol import (
     NapoleonHomeOutboxAssembler,
@@ -36,6 +38,7 @@ from custom_components.napoleon_home.const import (
     AUTH_USER,
     BLE_AUTH_STATUS_NOT_PROVISIONED,
     BLE_AUTH_STATUS_REJECTED,
+    BLE_STATUS_GENERAL_FAILURE,
     DISPLAY_NAME_UUID,
     DOMAIN,
     DSN_UUID,
@@ -44,6 +47,7 @@ from custom_components.napoleon_home.const import (
     LOGGER,
     OEM_MODEL_UUID,
     OUTBOX_UUID,
+    WRITE_TIMEOUT,
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
@@ -70,6 +74,11 @@ def _is_att_insufficient_auth(err: Exception) -> bool:
         and err.dbus_error == "org.bluez.Error.Failed"
         and (err.dbus_error_details or "").startswith("ATT error: 0x05")
     )
+
+
+def _reply_status(msg: dict[str, Any]) -> int | None:
+    """Return a reply's status code, which the grill sends at the top level of the message."""
+    return msg.get("s", (msg.get("p") or {}).get("s"))
 
 
 class NapoleonHomeBLESession:
@@ -112,6 +121,7 @@ class NapoleonHomeBLESession:
         self._write_lock: asyncio.Lock = asyncio.Lock()
         self._seq: int = 0
         self._handlers: dict[str, list[Callable[[dict[str, Any]], None]]] = {}
+        self._pending_writes: dict[int, asyncio.Future[int | None]] = {}
         self._dsn: str | None = None
         self._display_name: str | None = None
         self._model: str | None = None
@@ -182,8 +192,30 @@ class NapoleonHomeBLESession:
         opcode: str | None = msg.get("o")
         if not opcode:
             return
+        if opcode in ("opr", "ukn"):
+            self._resolve_pending_write(msg)
         for handler in list(self._handlers.get(opcode, [])):
             handler(msg)
+
+    def _resolve_pending_write(self, msg: dict[str, Any]) -> None:
+        """Hand a write reply to the caller waiting on the same message ID.
+
+        Matches on the ID alone, as the Napoleon app does, because a refusal
+        may leave out the property name.
+        """
+        pending = self._pending_writes.get(msg.get("i", -1))
+        if pending is None or pending.done():
+            return
+        status = _reply_status(msg)
+        if msg.get("o") == "ukn" and not status:
+            status = BLE_STATUS_GENERAL_FAILURE
+        pending.set_result(status)
+
+    def _fail_pending_writes(self) -> None:
+        """Release callers waiting for a reply that can no longer arrive."""
+        for pending in self._pending_writes.values():
+            if not pending.done():
+                pending.set_exception(NapoleonHomeDisconnectedError("grill disconnected before it replied"))
 
     # ── Connection lifecycle ─────────────────────────────────────────────────
 
@@ -212,11 +244,16 @@ class NapoleonHomeBLESession:
         self._seq = 0
         self._assembler = NapoleonHomeOutboxAssembler()
 
+        def _disconnected(client: BleakClientWithServiceCache) -> None:
+            self._fail_pending_writes()
+            if on_disconnect is not None:
+                on_disconnect(client)
+
         self._client = await establish_connection(
             BleakClientWithServiceCache,
             ble_device,
             self._mac,
-            disconnected_callback=on_disconnect,
+            disconnected_callback=_disconnected,
             max_attempts=1,
             ble_device_callback=ble_device_callback,
         )
@@ -286,6 +323,7 @@ class NapoleonHomeBLESession:
 
     async def disconnect(self) -> None:
         """Disconnect from the grill (suppresses errors)."""
+        self._fail_pending_writes()
         if self._client is not None:
             with contextlib.suppress(Exception):
                 await self._client.disconnect()
@@ -339,6 +377,39 @@ class NapoleonHomeBLESession:
             ble_client = self._client
             for chunk in chunks:
                 await ble_client.write_gatt_char(INBOX_UUID, chunk, response=True)
+
+    async def write_property(self, name: str, type_code: int, value: Any) -> None:
+        """
+        Write a property with ``Opr`` and wait for the grill to accept it.
+
+        Args:
+            name: Ayla property name.
+            type_code: Ayla type code for the property.
+            value: Value to write.
+
+        Raises:
+            NapoleonHomeDisconnectedError: The grill is not connected, or drops
+                the connection before it replies.
+            NapoleonHomeWriteRejectedError: The grill refused the write.
+            TimeoutError: The grill did not reply within ``WRITE_TIMEOUT``.
+
+        """
+        if not self.connected:
+            raise NapoleonHomeDisconnectedError("grill is not connected")
+        self._seq += 1
+        seq = self._seq
+        reply: asyncio.Future[int | None] = asyncio.get_running_loop().create_future()
+        self._pending_writes[seq] = reply
+        try:
+            await self.write_msg("Opr", {"n": name, "t": type_code, "v": value}, ack_seq=seq)
+            status = await asyncio.wait_for(reply, timeout=WRITE_TIMEOUT)
+        finally:
+            del self._pending_writes[seq]
+            if reply.done() and not reply.cancelled():
+                # Mark any disconnect error as retrieved when the GATT write itself failed first.
+                reply.exception()
+        if status:
+            raise NapoleonHomeWriteRejectedError(status)
 
     async def check_provisioned(self) -> bool | None:
         """
@@ -408,7 +479,7 @@ class NapoleonHomeBLESession:
                 with contextlib.suppress(asyncio.QueueFull):
                     auth_queue.put_nowait(f"challenge:{challenge}")
             elif t == 2:
-                s = payload.get("s")
+                s = _reply_status(msg)
                 token = _AUTH_REJECTED if s == BLE_AUTH_STATUS_REJECTED else _AUTH_ACCEPTED
                 with contextlib.suppress(asyncio.QueueFull):
                     auth_queue.put_nowait(token)
