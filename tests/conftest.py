@@ -22,6 +22,7 @@ from unittest.mock import patch
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from bleak.exc import BleakDBusError, BleakError
+from bleak_retry_connector import BleakNotFoundError
 from habluetooth import BluetoothServiceInfoBleak, get_manager
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -108,6 +109,12 @@ class RadioGrill:
         self.pairing: asyncio.Event | None = None
         self.notify_error: Exception | None = None
         self.through_proxy = False
+        self.old_pairing = False
+        self.refuse_at = "notify"
+        self.can_forget = True
+        self.forgotten = 0
+        self.must_be_found_again = False
+        self.lost = False
         self.drop_on: str | None = None
         self.characteristics = {
             "00002a00": "Prestige-1F2",
@@ -126,6 +133,7 @@ class RadioGrill:
 
     def advertise(self, *, rssi: int = -60, name: str | None = "Prestige-1F2") -> None:
         """Broadcast an advertisement through Home Assistant's own Bluetooth manager."""
+        self.lost = False
         uuids = ["0000fe28-0000-1000-8000-00805f9b34fb"]
         get_manager().scanner_adv_received(
             BluetoothServiceInfoBleak(
@@ -150,6 +158,8 @@ class RadioGrill:
             if device.address == neighbour.address:
                 return await neighbour.connect(client_class, device, name, **kwargs)
         self.connections += 1
+        if self.lost:
+            raise BleakNotFoundError(self.address)
         if self.connect_error is not None:
             raise self.connect_error
         self.link = RadioLink(self, kwargs.get("disconnected_callback"))
@@ -212,10 +222,25 @@ class RadioLink:
                 raise BleakError("Pairing failed due to error: 82")
             raise BleakDBusError("org.bluez.Error.AuthenticationFailed", [])
 
+    def _refuse(self) -> None:
+        """Refuse a pairing the grill no longer knows, which ``pair`` does not notice."""
+        raise BleakDBusError("org.bluez.Error.Failed", ["ATT error: 0x05"])
+
+    async def unpair(self) -> None:
+        """Forget the pairing. BlueZ then has to find the grill again as well."""
+        if not self._grill.can_forget:
+            raise NotImplementedError
+        self._grill.forgotten += 1
+        self._grill.old_pairing = False
+        self._grill.lost = self._grill.must_be_found_again
+        self.drop()
+
     async def start_notify(self, _uuid: str, notify: Callable[[Any, bytearray], None]) -> None:
         """Start receiving messages from the grill."""
         if self._grill.notify_error is not None:
             raise self._grill.notify_error
+        if self._grill.old_pairing and self._grill.refuse_at == "notify":
+            self._refuse()
         if self._grill.bonded_elsewhere:
             # What an ESPHome proxy raises, with the code from the grill attached.
             cause = Exception("Bluetooth GATT Error")
@@ -225,6 +250,8 @@ class RadioLink:
 
     async def write_gatt_char(self, _uuid: str, chunk: bytes, *, response: bool) -> None:
         """Take part of a message, and reply once it is complete."""
+        if self._grill.old_pairing:
+            self._refuse()
         assert response
         assert len(chunk) <= self.mtu_size - 3
         if chunk.startswith(b"{"):

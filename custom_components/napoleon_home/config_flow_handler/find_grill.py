@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from bleak.exc import BleakError
+from bleak_retry_connector import BleakNotFoundError
+
 from custom_components.napoleon_home.bluetooth import (
     NapoleonHomeAlreadyBondedError,
     NapoleonHomeBLESession,
@@ -89,6 +92,29 @@ def _nearby_candidates(hass: HomeAssistant, mac: str, device_name: str) -> list[
     ]
 
 
+async def _async_authenticate(
+    hass: HomeAssistant, address: str, local_key: str, *, forget_refused_pairing: bool
+) -> None:
+    """Log in to a grill, pairing again once if it refuses a saved pairing."""
+    ble_device = async_ble_device_from_address(hass, address, connectable=True)
+    if ble_device is None:
+        raise BleakNotFoundError(address)
+    session = NapoleonHomeBLESession(address, forget_refused_pairing=forget_refused_pairing)
+    try:
+        async with session:
+            await session.connect(ble_device)
+            await session.authenticate(local_key)
+    except NapoleonHomeAlreadyBondedError as refused:
+        if not session.pairing_forgotten:
+            raise
+        try:
+            await _async_authenticate(hass, address, local_key, forget_refused_pairing=False)
+        except BleakError, TimeoutError:
+            # The adapter may not have found the grill again yet, so the refusal is
+            # still the most useful thing to report.
+            raise refused from None
+
+
 async def async_find_grill(
     hass: HomeAssistant, mac: str, device_name: str, local_key: str, *, own: Collection[str]
 ) -> str:
@@ -119,13 +145,8 @@ async def async_find_grill(
     rejected: ConfigEntryAuthFailed | None = None
     failed = False
     for candidate in candidates:
-        ble_device = async_ble_device_from_address(hass, candidate, connectable=True)
-        if ble_device is None:
-            continue
         try:
-            async with NapoleonHomeBLESession(candidate) as session:
-                await session.connect(ble_device)
-                await session.authenticate(local_key)
+            await _async_authenticate(hass, candidate, local_key, forget_refused_pairing=candidate in own)
         except (NapoleonHomeAlreadyBondedError, NapoleonHomeNotProvisionedError) as err:
             if candidate in own:
                 raise

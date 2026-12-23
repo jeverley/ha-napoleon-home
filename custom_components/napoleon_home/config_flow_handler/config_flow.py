@@ -444,6 +444,18 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         return await self.async_step_key_retrieval()
 
     async def _async_probe_ble(self, mac: str) -> ProbeOutcome:
+        """Probe the grill, pairing again once if it refuses a saved pairing."""
+        session = NapoleonHomeBLESession(mac, forget_refused_pairing=True)
+        outcome = await self._async_probe_session(mac, session)
+        if session.pairing_forgotten:
+            retried = await self._async_probe_session(mac, NapoleonHomeBLESession(mac))
+            # The adapter may not have found the grill again yet. Keep the refusal
+            # then, as the next attempt will pair from scratch.
+            if retried is not ProbeOutcome.UNREACHABLE:
+                outcome = retried
+        return outcome
+
+    async def _async_probe_session(self, mac: str, session: NapoleonHomeBLESession) -> ProbeOutcome:
         """Connect, bond, and probe provisioning state.
 
         Returns a ProbeOutcome. Reads DSN and display name or model string from
@@ -454,7 +466,7 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         if ble_device is None:
             return ProbeOutcome.UNREACHABLE
         try:
-            async with NapoleonHomeBLESession(mac) as session:
+            async with session:
                 # Catch AlreadyBondedError so we can still harvest session.model (0x2A00),
                 # which connect() reads before pair(). DSN and display_name are read after
                 # pair() and are unavailable in the bonded case.

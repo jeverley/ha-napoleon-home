@@ -226,6 +226,7 @@ async def test_a_neighbours_grill_does_not_affect_setup(hass, radio, account, st
     account.refresh()
     result = await submit(hass, result["flow_id"], SIGN_IN)
     assert radio.neighbours[0].connections == 1
+    assert radio.neighbours[0].forgotten == 0
     assert result["step_id"] == "key_retrieval"
     assert result["errors"] == {"base": "ble_key_rejected"}
 
@@ -283,3 +284,26 @@ async def test_sign_in_that_updates_nothing_is_not_reported_as_working(
     result = await sign_in_again(hass, entry)
     assert result["errors"] == {"base": error}
     assert entry.data[CONF_DEVICES][DSN]["local_key"] == "old-key"
+
+
+async def test_add_a_grill_that_was_reset(hass, radio, account) -> None:
+    """A pairing left from an earlier setup does not get in the way."""
+    radio.old_pairing = True
+    result = await confirm(hass, radio)
+    assert result["step_id"] == "key_retrieval"
+    radio.old_pairing = True
+    result = await submit(hass, result["flow_id"], SIGN_IN)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert radio.forgotten == 2
+    assert await hass.config_entries.async_unload(result["result"].entry_id)
+
+
+async def test_add_a_reset_grill_that_has_to_be_found_again(hass, radio, account) -> None:
+    """The reset step is still shown until the adapter has found the grill again."""
+    radio.old_pairing = True
+    radio.must_be_found_again = True
+    result = await confirm(hass, radio)
+    assert result["step_id"] == "factory_reset_guide"
+    radio.advertise()
+    result = await submit(hass, result["flow_id"])
+    assert result["step_id"] == "key_retrieval"

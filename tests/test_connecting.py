@@ -216,7 +216,8 @@ async def test_grill_paired_elsewhere_is_not_tried_again(hass, radio, add_entry)
     await raise_repair(hass, radio, add_entry(), bonded_elsewhere=True)
     radio.advertise(name="Prestige-changed")
     await wait_for_retry(hass)
-    assert radio.connections == 1
+    assert radio.connections == 2
+    assert radio.forgotten == 1
 
 
 @pytest.mark.parametrize(
@@ -330,7 +331,7 @@ async def test_grill_already_on_and_paired_elsewhere_is_not_tried_again(hass, ra
     await start(hass, add_entry())
     radio.advertise(name="Prestige-changed")
     await wait_for_retry(hass)
-    assert radio.connections == 1
+    assert radio.connections == 2
 
 
 async def test_grill_paired_elsewhere_is_recognised_through_a_proxy(hass, radio, add_entry) -> None:
@@ -364,3 +365,78 @@ async def test_natural_gas_reported_by_the_grill_removes_tank_entities(hass, rad
     assert f"{DSN}_probe_1" in left
     assert hass.states.get(PROBE).state == "71.0"
     assert radio.connections == 2, "one reload is enough"
+
+
+@pytest.mark.parametrize("refuse_at", ["notify", "login"])
+async def test_factory_reset_grill_pairs_again(hass, radio, add_entry, refuse_at) -> None:
+    """A pairing the grill has forgotten is replaced straight away, without the user's help."""
+    radio.old_pairing = True
+    radio.refuse_at = refuse_at
+    await start(hass, add_entry())
+    radio.advertise()
+    await settle(hass)
+    assert radio.forgotten == 1
+    assert radio.accepted == [True]
+    assert not [i for i in ir.async_get(hass).issues.values() if i.domain == DOMAIN]
+
+
+async def test_factory_reset_grill_that_has_to_be_found_again(hass, radio, add_entry) -> None:
+    """An adapter that forgets the grill as well needs a moment, which is not a refusal."""
+    radio.old_pairing = True
+    radio.must_be_found_again = True
+    await start(hass, add_entry())
+    radio.advertise()
+    await settle(hass)
+    assert radio.accepted == []
+    assert not [i for i in ir.async_get(hass).issues.values() if i.domain == DOMAIN]
+    radio.advertise()
+    await wait_for_retry(hass)
+    assert radio.accepted == [True]
+
+
+async def test_proxy_that_cannot_forget_a_pairing(hass, radio, add_entry) -> None:
+    """The user is told, as nothing else can be done."""
+    radio.can_forget = False
+    issue = await raise_repair(hass, radio, add_entry(), old_pairing=True)
+    assert issue.translation_key == "already_bonded"
+    assert radio.connections == 1
+
+
+async def test_grill_can_be_reset_more_than_once(hass, radio, add_entry) -> None:
+    """A login that works allows pairing again the next time."""
+    await start(hass, add_entry())
+    radio.advertise()
+    await settle(hass)
+    for count in (1, 2):
+        radio.old_pairing = True
+        radio.link.drop()
+        await settle(hass)
+        assert radio.forgotten == count
+        assert radio.accepted[-1] is True
+        assert len(radio.accepted) == count + 1
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        {"connect_error": BleakConnectionError("weak signal")},
+        {"connect_error": BleakError("failed")},
+        {"notify_error": BleakError("disconnected")},
+        {"notify_error": TimeoutError()},
+        {"silent": True},
+        {"key": "changed"},
+        {"registered": False},
+    ],
+)
+async def test_other_problems_never_forget_the_pairing(hass, radio, add_entry, problem) -> None:
+    """A grill that is set up accepts no new pairings, so a good one must be kept."""
+    for name, value in problem.items():
+        setattr(radio, name, value)
+    await start(hass, add_entry())
+    with patch("custom_components.napoleon_home.bluetooth.session.AUTH_TIMEOUT", 0.01):
+        radio.advertise()
+        await settle(hass)
+        for _ in range(6):
+            await wait_for_retry(hass)
+    assert radio.connections > 0
+    assert radio.forgotten == 0

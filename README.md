@@ -124,10 +124,12 @@ If the grill's local key expires, Home Assistant will prompt for your Napoleon a
 
 ### Grill bonded to another device
 
-Home Assistant will raise a repair issue if the grill rejects the Bluetooth bond. The grill must be factory reset to clear its existing bond before it will accept a new pairing. To resolve:
+If the grill refuses the saved Bluetooth pairing, Home Assistant forgets it and pairs again by itself. This lets a grill you have factory reset reconnect.
+
+Home Assistant raises a repair issue if the grill refuses again, because it is paired with another device and has to be factory reset before it accepts a new pairing. To resolve:
 
 1. **Factory reset the grill controller** to clear its existing Bluetooth bond (refer to your grill's manual for the reset procedure).
-2. Resolve the repair issue in Home Assistant — HA will re-pair and bond with the grill.
+2. Select **Submit** on the repair issue in Home Assistant to pair with the grill again.
 3. Open the Napoleon app and re-provision the grill to restore cloud/app control.
 
 The grill accepts new BLE bonds before cloud provisioning is complete, so the Napoleon app can bond and provision in step 3. Once provisioned, the grill locks out further new bonds — both Home Assistant and the Napoleon app retain their existing bonds and coexist.

@@ -42,6 +42,7 @@ from custom_components.napoleon_home.const import (
     DISPLAY_NAME_UUID,
     DOMAIN,
     DSN_UUID,
+    FORGET_PAIRING_TIMEOUT,
     GATT_DEVICE_NAME_UUID,
     INBOX_UUID,
     LOGGER,
@@ -117,9 +118,20 @@ class NapoleonHomeBLESession:
 
     """
 
-    def __init__(self, mac: str) -> None:
-        """Initialise session state. No BLE connection is made here."""
+    def __init__(self, mac: str, *, forget_refused_pairing: bool = False) -> None:
+        """
+        Initialise session state. No BLE connection is made here.
+
+        Args:
+            mac: Bluetooth address of the grill.
+            forget_refused_pairing: Forget the saved pairing on disconnecting if the
+                grill refused it, as it does after a factory reset.
+
+        """
         self._mac = mac
+        self._forget_refused_pairing = forget_refused_pairing
+        self._pairing_refused = False
+        self._pairing_forgotten = False
         self._client: BleakClientWithServiceCache | None = None
         self._mtu: int = 512
         self._assembler: NapoleonHomeOutboxAssembler = NapoleonHomeOutboxAssembler()
@@ -138,6 +150,11 @@ class NapoleonHomeBLESession:
     def connected(self) -> bool:
         """Return True if the underlying BleakClient is currently connected."""
         return self._client is not None and self._client.is_connected
+
+    @property
+    def pairing_forgotten(self) -> bool:
+        """Return True if a refused pairing was forgotten, so pairing again is worth a try."""
+        return self._pairing_forgotten
 
     @property
     def mtu(self) -> int:
@@ -296,6 +313,7 @@ class NapoleonHomeBLESession:
                     self._mac,
                     err,
                 )
+                self._pairing_refused = True
                 raise NapoleonHomeAlreadyBondedError(
                     f"Napoleon Home {self._mac}: grill rejected pairing (bonded to another device)"
                 ) from err
@@ -341,9 +359,30 @@ class NapoleonHomeBLESession:
         """Disconnect from the grill (suppresses errors)."""
         self._fail_pending_writes()
         if self._client is not None:
+            if self._pairing_refused and self._forget_refused_pairing:
+                await self._async_forget_pairing(self._client)
             with contextlib.suppress(Exception):
                 await self._client.disconnect()
             self._client = None
+
+    async def _async_forget_pairing(self, client: BleakClientWithServiceCache) -> None:
+        """
+        Make the adapter or proxy forget the grill's pairing.
+
+        Adapters keep using a saved pairing even after the grill has lost its half
+        of it. Only do this once the grill has refused the pairing, because a grill
+        that is set up accepts no new ones and a working pairing can't be replaced.
+        """
+        self._forget_refused_pairing = False
+        try:
+            async with asyncio.timeout(FORGET_PAIRING_TIMEOUT):
+                await client.unpair()
+        except Exception as err:  # noqa: BLE001
+            # Older ESPHome proxies can't do this.
+            LOGGER.debug("Napoleon Home %s: could not forget the refused pairing: %r", self._mac, err)
+            return
+        LOGGER.info("Napoleon Home %s: forgot a pairing that the grill refused", self._mac)
+        self._pairing_forgotten = True
 
     # ── Protocol operations ──────────────────────────────────────────────────
 
@@ -565,6 +604,7 @@ class NapoleonHomeBLESession:
     def _raise_if_bonded(self, err: Exception) -> None:
         """Raise NapoleonHomeAlreadyBondedError if err is an ATT Insufficient Authentication error."""
         if _is_att_insufficient_auth(err):
+            self._pairing_refused = True
             raise NapoleonHomeAlreadyBondedError(f"Napoleon Home {self._mac}: grill refuses bond (ATT 0x05)") from err
 
     async def _read_gatt_char_string(self, uuid: str, label: str) -> str | None:

@@ -145,6 +145,7 @@ class NapoleonHomeBLEMixin:
         self._retry_cancel: CALLBACK_TYPE | None = None
         self._stopping: bool = False
         self._circuit_open: bool = False
+        self._pairing_retried: bool = False
         self._bsmode_desired: int = 1
         self._pushed: set[str] = set()
 
@@ -273,6 +274,8 @@ class NapoleonHomeBLEMixin:
             return
         self._connecting = True
         retry = True
+        retry_now = False
+        session = NapoleonHomeBLESession(self._mac, forget_refused_pairing=not self._pairing_retried)
         try:
             LOGGER.debug(
                 "Napoleon Home %s: BLE connect (failure_count=%d/%d)",
@@ -281,7 +284,6 @@ class NapoleonHomeBLEMixin:
                 MAX_CONNECT_FAILURES,
             )
 
-            session = NapoleonHomeBLESession(self._mac)
             try:
                 await session.connect(
                     device,
@@ -315,6 +317,7 @@ class NapoleonHomeBLEMixin:
             # Auth succeeded — clear any open repair issues.
             self._authenticated = True
             self._connect_failures = 0
+            self._pairing_retried = False
             ir.async_delete_issue(self.hass, DOMAIN, _issue_id("already_bonded", self._mac))
             ir.async_delete_issue(self.hass, DOMAIN, _issue_id("not_provisioned", self._mac))
             self.update_interval = timedelta(seconds=self._poll_interval)
@@ -366,6 +369,12 @@ class NapoleonHomeBLEMixin:
             return
 
         except NapoleonHomeAlreadyBondedError:
+            await self._disconnect_session()
+            if session.pairing_forgotten:
+                # The grill has probably been factory reset. Pair again, but only once.
+                self._pairing_retried = True
+                retry_now = True
+                return
             LOGGER.error(
                 "Napoleon Home %s: grill is bonded to another device (ATT 0x05) — "
                 "factory reset the grill then confirm the repair in HA",
@@ -384,7 +393,6 @@ class NapoleonHomeBLEMixin:
                 translation_placeholders={"name": device_name},
                 data={"entry_id": self.config_entry.entry_id, "dsn": self.dsn},
             )
-            await self._disconnect_session()
             return
 
         except Exception:  # noqa: BLE001
@@ -407,7 +415,9 @@ class NapoleonHomeBLEMixin:
                 await self._disconnect_session()
         finally:
             self._connecting = False
-            if retry and not (self.connected or self._stopping or self._circuit_open):
+            if retry_now and not self._stopping:
+                self._register_bt_callback()
+            elif retry and not (self.connected or self._stopping or self._circuit_open):
                 self._schedule_retry()
 
     async def _disconnect_session(self) -> None:
@@ -433,6 +443,7 @@ class NapoleonHomeBLEMixin:
     def async_close_circuit(self) -> None:
         """Re-enable BLE reconnection after a circuit-breaker repair is confirmed."""
         self._circuit_open = False
+        self._pairing_retried = False
         if not self._stopping and not self.connected and not self._connecting:
             self._register_bt_callback()
 
