@@ -6,6 +6,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from bleak.exc import BleakError
+from bleak_retry_connector import BleakConnectionError, BleakNotFoundError
 import pytest
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
@@ -27,6 +28,12 @@ async def start(hass, entry) -> None:
 async def settle(hass) -> None:
     """Wait for connecting, logging in and polling, which run in the background."""
     await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def wait_for_retry(hass) -> None:
+    """Move on to the next connection attempt."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await settle(hass)
 
 
 async def test_connects_when_the_grill_switches_on(hass, radio, add_entry) -> None:
@@ -69,21 +76,49 @@ async def test_reconnects_after_losing_the_connection(hass, radio, add_entry) ->
     assert float(hass.states.get(PROBE).state) == 74
 
 
-@pytest.mark.xfail(strict=True, reason="Home Assistant drops repeated advertisements, and nothing else tries again")
 async def test_failed_connection_is_tried_again(hass, radio, add_entry) -> None:
     """One failed attempt does not leave a grill that is still switched on disconnected."""
     await start(hass, add_entry())
     radio.connect_error = BleakError("failed")
     radio.advertise()
     await settle(hass)
+    assert radio.connections == 1
     radio.connect_error = None
     radio.advertise()
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=2))
-    await settle(hass)
+    await wait_for_retry(hass)
     assert radio.accepted == [True]
 
 
-@pytest.mark.xfail(strict=True, reason="Entities are not told about a disconnect, so they keep their last values")
+@pytest.mark.parametrize("error", [BleakNotFoundError("off"), BleakConnectionError("off"), TimeoutError()])
+async def test_grill_that_is_off_never_counts_as_faulty(hass, radio, add_entry, error) -> None:
+    """A grill can be switched off for as long as the user likes."""
+    await start(hass, add_entry())
+    radio.advertise()
+    await settle(hass)
+    radio.connect_error = error
+    radio.link.drop()
+    await settle(hass)
+    assert radio.connections == 2
+    for _ in range(10):
+        await wait_for_retry(hass)
+    assert radio.connections == 12
+    radio.connect_error = None
+    await wait_for_retry(hass)
+    assert radio.accepted == [True, True]
+
+
+async def test_unloading_stops_retries(hass, radio, add_entry) -> None:
+    """Nothing connects to the grill once the integration is unloaded."""
+    entry = add_entry()
+    await start(hass, entry)
+    radio.connect_error = BleakConnectionError("failed")
+    radio.advertise()
+    await settle(hass)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await wait_for_retry(hass)
+    assert radio.connections == 1
+
+
 async def test_entities_are_unavailable_after_a_disconnect(hass, radio, add_entry) -> None:
     """A grill that is switched off does not keep showing its last temperature."""
     await start(hass, add_entry())
@@ -108,7 +143,7 @@ async def test_long_messages_from_the_grill_are_joined(hass, radio, add_entry) -
 
 
 async def test_grill_that_does_not_answer_is_tried_again(hass, radio, add_entry) -> None:
-    """A login that times out is retried when the advertisement changes."""
+    """A login that times out is retried."""
     await start(hass, add_entry())
     radio.silent = True
     with patch("custom_components.napoleon_home.bluetooth.session.AUTH_TIMEOUT", 0.01):
@@ -118,8 +153,7 @@ async def test_grill_that_does_not_answer_is_tried_again(hass, radio, add_entry)
     assert not radio.link.is_connected
 
     radio.silent = False
-    radio.advertise(rssi=-70, name="Prestige-changed")
-    await settle(hass)
+    await wait_for_retry(hass)
     assert radio.accepted == [True]
 
 
@@ -128,9 +162,10 @@ async def test_stops_after_repeated_failures(hass, radio, add_entry) -> None:
     entry = add_entry()
     await start(hass, entry)
     radio.connect_error = BleakError("failed")
-    for attempt in range(8):
-        radio.advertise(name=f"Prestige-{attempt}")
-        await settle(hass)
+    radio.advertise()
+    await settle(hass)
+    for _ in range(8):
+        await wait_for_retry(hass)
     assert radio.connections == 5
 
     radio.connect_error = None
@@ -155,7 +190,7 @@ async def test_unregistered_grill_raises_a_repair(hass, radio, add_entry) -> Non
     issue = await raise_repair(hass, radio, add_entry(), registered=False)
     assert issue.translation_key == "not_provisioned"
     radio.advertise(name="Prestige-changed")
-    await settle(hass)
+    await wait_for_retry(hass)
     assert radio.connections == 1
 
 
@@ -165,20 +200,22 @@ async def test_grill_paired_elsewhere_raises_a_repair(hass, radio, add_entry) ->
     assert issue.translation_key == "already_bonded"
 
 
-@pytest.mark.xfail(strict=True, reason="The advertisement callback is registered before retries are stopped")
 async def test_grill_paired_elsewhere_is_not_tried_again(hass, radio, add_entry) -> None:
     """Trying again cannot work until the user has reset the grill."""
     await raise_repair(hass, radio, add_entry(), bonded_elsewhere=True)
     radio.advertise(name="Prestige-changed")
-    await settle(hass)
+    await wait_for_retry(hass)
     assert radio.connections == 1
 
 
-@pytest.mark.xfail(strict=True, reason="The repair looks the grill up by address instead of serial number")
-async def test_confirming_a_repair_connects_again(hass, radio, add_entry) -> None:
+@pytest.mark.parametrize(
+    ("name", "problem", "solved"), [("registered", False, True), ("bonded_elsewhere", True, False)]
+)
+async def test_confirming_a_repair_connects_again(hass, radio, add_entry, name, problem, solved) -> None:
     """Confirming the repair is enough, without reloading the integration."""
-    issue = await raise_repair(hass, radio, add_entry(), registered=False)
-    radio.registered = True
+    issue = await raise_repair(hass, radio, add_entry(), **{name: problem})
+    assert issue.translation_placeholders == {"name": "Grill"}
+    setattr(radio, name, solved)
     flow = await async_create_fix_flow(hass, issue.issue_id, issue.data)
     flow.hass = hass
     await flow.async_step_confirm({})

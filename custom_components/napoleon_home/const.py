@@ -53,6 +53,7 @@ CONF_FUEL_TYPE = "fuel_type"  # Manual choice, overrides anything the grill or c
 AUTH_TIMEOUT = 15
 WRITE_TIMEOUT = 10  # Same limit as the Napoleon app
 MAX_CONNECT_FAILURES = 5
+RECONNECT_DELAY_S = 30
 POLL_INTERVAL_S = 30
 POLL_PROPERTY_DELAY_S = 0.05
 

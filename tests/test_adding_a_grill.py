@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import aiohttp
 from bleak.exc import BleakError
 import pytest
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.napoleon_home.const import CONF_DEVICES
 from homeassistant.config_entries import SOURCE_BLUETOOTH, SOURCE_REAUTH
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.util import dt as dt_util
 
 DOMAIN = "napoleon_home"
 DSN = "AC000W000000001"
@@ -174,8 +178,10 @@ async def test_sign_in_again_after_the_key_changes(hass, radio, account, add_ent
     assert await hass.config_entries.async_setup(entry.entry_id)
     radio.advertise()
     await settle(hass)
-    assert True not in radio.accepted
-    assert False in radio.accepted
+    assert radio.accepted == [False]
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await settle(hass)
+    assert radio.accepted == [False], "the same key is not worth trying again"
     [flow] = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
     assert flow["context"]["source"] == SOURCE_REAUTH
 

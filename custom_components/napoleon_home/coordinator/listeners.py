@@ -21,12 +21,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
-from bleak_retry_connector import BleakClientWithServiceCache, BleakNotFoundError
+from bleak_retry_connector import (
+    BleakAbortedError,
+    BleakClientWithServiceCache,
+    BleakConnectionError,
+    BleakNotFoundError,
+    BleakOutOfConnectionSlotsError,
+)
 
 from custom_components.napoleon_home.bluetooth import (
     NapoleonHomeAlreadyBondedError,
@@ -45,6 +51,7 @@ from custom_components.napoleon_home.const import (
     PROP_BSMODE,
     PROP_TYPE_BOOL,
     PROP_TYPE_STRING,
+    RECONNECT_DELAY_S,
 )
 from custom_components.napoleon_home.data import format_target
 from homeassistant.components.bluetooth import (
@@ -57,11 +64,22 @@ from homeassistant.components.bluetooth import (
 from homeassistant.core import CALLBACK_TYPE, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_call_later
 
 if TYPE_CHECKING:
     from custom_components.napoleon_home.data import NapoleonHomeConfigEntry, NapoleonHomeGrillState
     from custom_components.napoleon_home.device_profiles import DeviceProfile, ProbeChannel
     from homeassistant.core import HomeAssistant
+
+
+# The grill is switched off, out of range or busy, which is normal and not a fault.
+_UNREACHABLE_ERRORS = (
+    BleakAbortedError,
+    BleakConnectionError,
+    BleakNotFoundError,
+    BleakOutOfConnectionSlotsError,
+    TimeoutError,
+)
 
 
 def _issue_id(prefix: str, mac: str) -> str:
@@ -93,6 +111,13 @@ class NapoleonHomeBLEMixin:
         _poll_interval: int
         profile: DeviceProfile
 
+        @property
+        def dsn(self) -> str:  # noqa: D102
+            ...
+
+        def async_update_listeners(self) -> None:  # noqa: D102
+            ...
+
         def async_set_updated_data(self, data: NapoleonHomeGrillState) -> None:  # noqa: D102
             ...
 
@@ -118,6 +143,7 @@ class NapoleonHomeBLEMixin:
         self._connecting: bool = False
         self._connect_failures: int = 0
         self._bt_cancel_callback: CALLBACK_TYPE | None = None
+        self._retry_cancel: CALLBACK_TYPE | None = None
         self._stopping: bool = False
         self._circuit_open: bool = False
         self._bsmode_desired: int = 1
@@ -145,9 +171,7 @@ class NapoleonHomeBLEMixin:
         reconnects automatically the next time an advertisement is seen.
         Cancels any existing callback first to ensure at most one is ever active.
         """
-        if self._bt_cancel_callback is not None:
-            self._bt_cancel_callback()
-            self._bt_cancel_callback = None
+        self._cancel_bt_callbacks()
         LOGGER.debug("Napoleon Home %s: waiting for advertisement", self._mac)
         LOGGER.debug("Napoleon Home %s: setup_stage=bt_callback_registered scan_mode=active", self._mac)
         self._bt_cancel_callback = async_register_callback(
@@ -156,6 +180,33 @@ class NapoleonHomeBLEMixin:
             {"address": self._mac, "connectable": True},
             BluetoothScanningMode.ACTIVE,
         )
+
+    def _cancel_bt_callbacks(self) -> None:
+        """Stop waiting for an advertisement or a retry."""
+        if self._bt_cancel_callback is not None:
+            self._bt_cancel_callback()
+            self._bt_cancel_callback = None
+        if self._retry_cancel is not None:
+            self._retry_cancel()
+            self._retry_cancel = None
+
+    @callback
+    def _schedule_retry(self) -> None:
+        """
+        Try again shortly after a failed connection.
+
+        Home Assistant drops repeated advertisements, so waiting for one could
+        leave a grill that is still switched on disconnected. Registering the
+        callback replays the last advertisement while the grill is in range.
+        """
+
+        @callback
+        def _retry(_now: datetime) -> None:
+            self._retry_cancel = None
+            self._register_bt_callback()
+
+        self._cancel_bt_callbacks()
+        self._retry_cancel = async_call_later(self.hass, RECONNECT_DELAY_S, _retry)
 
     @callback
     def _on_advertisement(
@@ -203,7 +254,7 @@ class NapoleonHomeBLEMixin:
 
         Creates a ``NapoleonHomeBLESession``, connects, registers the data
         notification handlers, then calls ``session.authenticate()``. Any error
-        during connect or auth increments the failure counter. After
+        once the grill has answered increments the failure counter. After
         ``MAX_CONNECT_FAILURES`` consecutive failures the circuit breaker opens
         (``_circuit_open = True``) and auto-reconnect stops. Reload the entry to
         resume.
@@ -220,6 +271,7 @@ class NapoleonHomeBLEMixin:
         if self._connecting or self.connected:
             return
         self._connecting = True
+        retry = True
         try:
             LOGGER.debug(
                 "Napoleon Home %s: BLE connect (failure_count=%d/%d)",
@@ -237,10 +289,8 @@ class NapoleonHomeBLEMixin:
                         async_ble_device_from_address(self.hass, self._mac, connectable=True) or device
                     ),
                 )
-            except (BleakNotFoundError, TimeoutError) as err:
-                LOGGER.debug("Napoleon Home %s: could not connect — %s", self._mac, err)
-                self._connecting = False
-                self._on_disconnect(None)
+            except _UNREACHABLE_ERRORS as err:
+                LOGGER.debug("Napoleon Home %s: could not connect: %s", self._mac, err)
                 return
             except Exception:
                 await session.disconnect()
@@ -286,7 +336,7 @@ class NapoleonHomeBLEMixin:
                 self._mac,
             )
             self._circuit_open = True
-            device_name = self.config_entry.data.get(CONF_DEVICES, {}).get(self._mac, {}).get("name", self._mac)
+            device_name = self.config_entry.data.get(CONF_DEVICES, {}).get(self.dsn, {}).get("name", self._mac)
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
@@ -296,7 +346,7 @@ class NapoleonHomeBLEMixin:
                 severity=ir.IssueSeverity.WARNING,
                 translation_key="not_provisioned",
                 translation_placeholders={"name": device_name},
-                data={"entry_id": self.config_entry.entry_id, "mac": self._mac},
+                data={"entry_id": self.config_entry.entry_id, "dsn": self.dsn},
             )
             await self._disconnect_session()
 
@@ -307,6 +357,11 @@ class NapoleonHomeBLEMixin:
             )
             self.config_entry.async_start_reauth(self.hass)
             await self._disconnect_session()
+            # The key stays wrong until the user signs in, which reloads the entry.
+            # Only a change in what the grill advertises is worth another try.
+            retry = False
+            if not self._stopping:
+                self._register_bt_callback()
             return
 
         except NapoleonHomeAlreadyBondedError:
@@ -316,7 +371,7 @@ class NapoleonHomeBLEMixin:
                 self._mac,
             )
             self._circuit_open = True
-            device_name = self.config_entry.data.get(CONF_DEVICES, {}).get(self._mac, {}).get("name", self._mac)
+            device_name = self.config_entry.data.get(CONF_DEVICES, {}).get(self.dsn, {}).get("name", self._mac)
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
@@ -326,7 +381,7 @@ class NapoleonHomeBLEMixin:
                 severity=ir.IssueSeverity.ERROR,
                 translation_key="already_bonded",
                 translation_placeholders={"name": device_name},
-                data={"entry_id": self.config_entry.entry_id, "mac": self._mac},
+                data={"entry_id": self.config_entry.entry_id, "dsn": self.dsn},
             )
             await self._disconnect_session()
             return
@@ -344,32 +399,22 @@ class NapoleonHomeBLEMixin:
                 await self._disconnect_session()
             else:
                 LOGGER.warning(
-                    "Napoleon Home %s: connection attempt failed — will retry on next advertisement", self._mac
+                    "Napoleon Home %s: connection attempt failed, will retry in %d seconds",
+                    self._mac,
+                    RECONNECT_DELAY_S,
                 )
-                await self._disconnect_session(notify_on_error=True)
+                await self._disconnect_session()
         finally:
             self._connecting = False
+            if retry and not (self.connected or self._stopping or self._circuit_open):
+                self._schedule_retry()
 
-    async def _disconnect_session(self, *, notify_on_error: bool = False) -> None:
-        """Disconnect the active session and reset auth state.
-
-        If no session is active, calls _on_disconnect directly so the BT
-        callback is re-registered (unless the circuit is open or we are stopping).
-        When notify_on_error=True, also calls _on_disconnect if the disconnect
-        call itself raises (used on non-fatal retry paths to keep the reconnect
-        cycle alive).
-        """
-        if self._session is not None:
-            session_ref = self._session
-            self._session = None
-            self._authenticated = False
-            try:
-                await session_ref.disconnect()
-            except Exception:  # noqa: BLE001
-                if notify_on_error:
-                    self._on_disconnect(None)
-        else:
-            self._on_disconnect(None)
+    async def _disconnect_session(self) -> None:
+        """Disconnect the active session and reset auth state."""
+        session, self._session = self._session, None
+        self._authenticated = False
+        if session is not None:
+            await session.disconnect()
 
     async def _async_apply_bsmode(self) -> None:
         """Write the desired battery saver mode, logging a failure instead of raising it."""
@@ -395,10 +440,12 @@ class NapoleonHomeBLEMixin:
         """
         Handle a BLE disconnection.
 
-        Clears all connection state and re-registers the advertisement callback
-        so the coordinator reconnects when the grill powers on again. Does not
-        re-register the callback during an intentional shutdown (``_stopping``) or
-        when the circuit breaker has opened after repeated failures (``_circuit_open``).
+        Clears all connection state, updates the entities and re-registers the
+        advertisement callback so the coordinator reconnects when the grill powers
+        on again. Does not re-register the callback during an intentional shutdown
+        (``_stopping``), when the circuit breaker has opened after repeated failures
+        (``_circuit_open``) or during a connection attempt, which decides for itself
+        whether to try again.
 
         Args:
             client: The disconnected BleakClient, or None if called manually.
@@ -416,7 +463,8 @@ class NapoleonHomeBLEMixin:
             self._connect_failures = 0
         self.update_interval = None
         LOGGER.debug("Disconnected from Napoleon Home %s — waiting for advertisement", self._mac)
-        if not self._stopping and not self._circuit_open:
+        self.async_update_listeners()
+        if not (self._stopping or self._circuit_open or self._connecting):
             self._register_bt_callback()
 
     # GATT notification handlers (registered on the session per-opcode)
@@ -634,8 +682,6 @@ class NapoleonHomeBLEMixin:
         """
         LOGGER.debug("Napoleon Home %s: shutting down BLE", self._mac)
         self._stopping = True
-        if self._bt_cancel_callback is not None:
-            self._bt_cancel_callback()
-            self._bt_cancel_callback = None
+        self._cancel_bt_callbacks()
         if self._session is not None:
             await self._session.disconnect()
