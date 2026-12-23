@@ -45,9 +45,9 @@ class NapoleonHomeProbeTempSensor(SensorEntity, NapoleonHomeEntity):
     """
     Temperature sensor for a single Napoleon Home probe.
 
-    Reports the current probe temperature in the unit selected on the grill
-    (Celsius or Fahrenheit per the ``TUNIT`` property). Returns ``None`` when
-    the probe is not connected or has not yet been polled.
+    Reports the native Celsius telemetry independently of the grill display unit.
+    Home Assistant converts the value to the user's preferred temperature unit.
+    Returns ``None`` when the probe is not connected or has not yet been polled.
 
     """
 
@@ -70,8 +70,8 @@ class NapoleonHomeProbeTempSensor(SensorEntity, NapoleonHomeEntity):
 
     @property
     def native_unit_of_measurement(self) -> str:
-        """Return the temperature unit matching the grill's current TUNIT setting."""
-        return UnitOfTemperature.CELSIUS if self.coordinator.data.tunit == 0 else UnitOfTemperature.FAHRENHEIT
+        """Return the native unit of the BLE temperature telemetry."""
+        return UnitOfTemperature.CELSIUS
 
     @property
     def native_value(self) -> float | None:
