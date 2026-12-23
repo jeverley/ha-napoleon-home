@@ -22,6 +22,7 @@ from .client import (
     NapoleonHomeApiClientAuthenticationError,
     NapoleonHomeApiClientCommunicationError,
     NapoleonHomeApiClientError,
+    NapoleonHomeApiClientNotFoundError,
 )
 
 __all__ = [
@@ -29,4 +30,5 @@ __all__ = [
     "NapoleonHomeApiClientAuthenticationError",
     "NapoleonHomeApiClientCommunicationError",
     "NapoleonHomeApiClientError",
+    "NapoleonHomeApiClientNotFoundError",
 ]

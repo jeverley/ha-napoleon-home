@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
-from bleak.exc import BleakDBusError
+from bleak.exc import BleakDBusError, BleakError
 from habluetooth import BluetoothServiceInfoBleak, get_manager
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -104,6 +104,11 @@ class RadioGrill:
         self.accepted: list[bool] = []
         self.received: list[dict[str, Any]] = []
         self.refused = {"DTYPE"}
+        self.neighbours: list[RadioGrill] = []
+        self.pairing: asyncio.Event | None = None
+        self.notify_error: Exception | None = None
+        self.through_proxy = False
+        self.drop_on: str | None = None
         self.characteristics = {
             "00002a00": "Prestige-1F2",
             "00000003": "thermometer-mqtt-eu",
@@ -139,8 +144,11 @@ class RadioGrill:
             )
         )
 
-    async def connect(self, _client_class: Any, _device: Any, _name: str, **kwargs: Any) -> RadioLink:
+    async def connect(self, client_class: Any, device: Any, name: str, **kwargs: Any) -> RadioLink:
         """Stand in for ``establish_connection``."""
+        for neighbour in self.neighbours:
+            if device.address == neighbour.address:
+                return await neighbour.connect(client_class, device, name, **kwargs)
         self.connections += 1
         if self.connect_error is not None:
             raise self.connect_error
@@ -185,9 +193,11 @@ class RadioLink:
         self._on_disconnect = on_disconnect
         self._notify: Callable[[Any, bytearray], None] | None = None
         self._parts = b""
+        if not grill.through_proxy:
+            self._acquire_mtu = self._agree_mtu
 
-    async def _acquire_mtu(self) -> None:
-        """Agree the message size, as BlueZ does."""
+    async def _agree_mtu(self) -> None:
+        """Agree the message size, which only BlueZ has to be asked to do."""
 
     async def read_gatt_char(self, uuid: str) -> bytes:
         """Read a characteristic."""
@@ -195,11 +205,22 @@ class RadioLink:
 
     async def pair(self) -> None:
         """Pair, unless the grill belongs to another device."""
+        if self._grill.pairing is not None:
+            await self._grill.pairing.wait()
         if self._grill.bonded_elsewhere:
+            if self._grill.through_proxy:
+                raise BleakError("Pairing failed due to error: 82")
             raise BleakDBusError("org.bluez.Error.AuthenticationFailed", [])
 
     async def start_notify(self, _uuid: str, notify: Callable[[Any, bytearray], None]) -> None:
         """Start receiving messages from the grill."""
+        if self._grill.notify_error is not None:
+            raise self._grill.notify_error
+        if self._grill.bonded_elsewhere:
+            # What an ESPHome proxy raises, with the code from the grill attached.
+            cause = Exception("Bluetooth GATT Error")
+            cause.error = SimpleNamespace(error=5)
+            raise BleakError(str(cause)) from cause
         self._notify = notify
 
     async def write_gatt_char(self, _uuid: str, chunk: bytes, *, response: bool) -> None:
@@ -216,6 +237,9 @@ class RadioLink:
                 return
         msg = json.loads(self._parts)
         self._grill.received.append(msg)
+        if self._grill.drop_on is not None and msg.get("p", {}).get("n") == self._grill.drop_on:
+            self.drop()
+            raise BleakError("Not connected")
         reply = None if self._grill.silent else self._grill.answer(msg)
         if reply is not None:
             asyncio.get_running_loop().call_soon(self.send, reply)
@@ -253,6 +277,8 @@ class FakeAccount:
         self._mocker = mocker
         self.grills = {DSN: ("Grill", "thermometer-mqtt-eu", "local-key", 2)}
         self.password_status = 200
+        self.key_errors: dict[str, int] = {}
+        self.address = MAC
         self.error: Exception | None = None
         self.refresh()
 
@@ -270,13 +296,22 @@ class FakeAccount:
         self._mocker.get(
             f"{devices}/devices.json",
             json=[
-                {"device": {"dsn": dsn, "friendly_name": name, "oem_model": model, "mac": MAC.replace(":", "")}}
+                {
+                    "device": {
+                        "dsn": dsn,
+                        "friendly_name": name,
+                        "oem_model": model,
+                        "mac": self.address.replace(":", ""),
+                    }
+                }
                 for dsn, (name, model, _key, _dtype) in self.grills.items()
             ],
         )
         for dsn, (_name, _model, key, dtype) in self.grills.items():
             self._mocker.get(
-                f"{devices}/devices/{dsn}/connection_config.json", json={"local_key": key, "local_key_id": 7}
+                f"{devices}/devices/{dsn}/connection_config.json",
+                json={"local_key": key, "local_key_id": 7},
+                status=self.key_errors.get(dsn, 200),
             )
             self._mocker.get(
                 f"{devices}/dsns/{dsn}/properties.json", json=[{"property": {"name": "DTYPE", "value": dtype}}]

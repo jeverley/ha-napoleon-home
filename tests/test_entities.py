@@ -119,7 +119,7 @@ async def test_targets_forgotten_on_disconnect(hass, setup_grill) -> None:
     """Targets may change while the grill is away, so old ones are not kept."""
     setup = await setup_grill()
     await call(hass, "number", "set_value", "number.grill_probe_1_target", value=63)
-    setup.coordinator._on_disconnect(None)  # noqa: SLF001
+    setup.coordinator._on_disconnect(setup.coordinator._session)  # noqa: SLF001
     assert setup.coordinator.data.target_temps[1] is None
 
 
@@ -142,10 +142,11 @@ async def test_tank_entities_follow_fuel_type(hass, setup_grill, device, fuel_ty
 
 async def test_fuel_type_reported_by_the_grill(hass, setup_grill, grill) -> None:
     """A grill that does report its fuel type needs no setting."""
-    await setup_grill()
+    setup = await setup_grill()
     grill.push({"o": "gpr", "i": 1, "p": {"n": "DTYPE", "v": 2}})
     await hass.async_block_till_done()
-    assert hass.states.get("sensor.grill_fuel_type").state == "propane"
+    assert setup.entry.data["devices"][DSN]["dtype"] == 2
+    assert setup.entry.runtime_data[DSN].fuel_type == "propane"
 
 
 async def test_tank_unit_is_unknown_until_reported(hass, setup_grill, grill) -> None:
@@ -190,3 +191,14 @@ async def test_battery_saver_refusal_does_not_raise(setup_grill, grill, caplog) 
     grill.reply = lambda msg: [{"o": "opr", "i": msg["i"], "s": 5}]
     await setup.coordinator._async_apply_bsmode()  # noqa: SLF001
     assert "could not set BSMODE=1" in caplog.text
+
+
+async def test_grill_temperature_does_not_need_a_connected_flag(hass, setup_grill, grill) -> None:
+    """Channel 4 is part of the grill, so there is nothing to plug in."""
+    await setup_grill()
+    grill.push({"o": "gpr", "i": 1, "p": {"n": "PRB_STAT", "v": 1}})
+    grill.push({"o": "gpr", "i": 2, "p": {"n": "PRB_TMP_FOUR", "v": 200.0}})
+    grill.push({"o": "gpr", "i": 3, "p": {"n": "PRB_TMP_TWO", "v": 60.0}})
+    await hass.async_block_till_done()
+    assert float(hass.states.get("sensor.grill_grill").state) == 200
+    assert hass.states.get("sensor.grill_probe_2").state == "unavailable"

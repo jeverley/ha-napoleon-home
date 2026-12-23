@@ -7,10 +7,10 @@ from datetime import timedelta
 import aiohttp
 from bleak.exc import BleakError
 import pytest
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.napoleon_home.const import CONF_DEVICES
-from homeassistant.config_entries import SOURCE_BLUETOOTH, SOURCE_REAUTH
+from homeassistant.config_entries import SOURCE_BLUETOOTH, SOURCE_IGNORE, SOURCE_REAUTH
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.util import dt as dt_util
 
@@ -200,3 +200,86 @@ async def test_sign_in_again_after_the_key_changes(hass, radio, account, add_ent
     assert radio.accepted[-1] is True
     assert entry.runtime_data[DSN].authenticated
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+SECOND = "AC000W000000002"
+OTHER_MAC = "11:22:33:44:55:66"
+
+
+def add_neighbour(radio, **state) -> None:
+    """Put another grill in range."""
+    neighbour = type(radio)()
+    neighbour.address = OTHER_MAC
+    neighbour.key = "neighbours-key"
+    for name, value in state.items():
+        setattr(neighbour, name, value)
+    radio.neighbours.append(neighbour)
+    neighbour.advertise(name="Prestige-999")
+
+
+@pytest.mark.parametrize("state", [{"bonded_elsewhere": True}, {"registered": False}])
+async def test_a_neighbours_grill_does_not_affect_setup(hass, radio, account, state) -> None:
+    """The user must not be told to reset or register their own grill because of another one."""
+    result = await confirm(hass, radio)
+    add_neighbour(radio, **state)
+    account.grills = {DSN: ("Grill", "thermometer-mqtt-eu", "another-key", 2)}
+    account.refresh()
+    result = await submit(hass, result["flow_id"], SIGN_IN)
+    assert radio.neighbours[0].connections == 1
+    assert result["step_id"] == "key_retrieval"
+    assert result["errors"] == {"base": "ble_key_rejected"}
+
+
+async def test_second_grill_whose_serial_number_cannot_be_read(hass, radio, account, add_entry) -> None:
+    """The grill that is already set up is passed over instead of ending setup."""
+    hass.config_entries.async_update_entry(add_entry(bt_mac_address=OTHER_MAC), unique_id="someone@example.com_eu")
+    account.grills[SECOND] = ("Second", "thermometer-mqtt-eu", radio.key, 2)
+    account.refresh()
+    del radio.characteristics["00000001"]
+    result = await confirm(hass, radio)
+    result = await submit(hass, result["flow_id"], SIGN_IN)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert list(result["result"].data[CONF_DEVICES]) == [SECOND]
+    assert await hass.config_entries.async_unload(result["result"].entry_id)
+
+
+async def test_ignored_grill_is_not_offered_again(hass, radio) -> None:
+    """Ignoring a neighbour's grill lasts."""
+    MockConfigEntry(domain=DOMAIN, source=SOURCE_IGNORE, unique_id=radio.address).add_to_hass(hass)
+    assert await discover(hass, radio) == []
+    assert radio.connections == 0
+
+
+async def sign_in_again(hass, entry):
+    """Submit the sign in form for an existing setup."""
+    result = await entry.start_reauth_flow(hass)
+    return await submit(hass, result["flow_id"], SIGN_IN)
+
+
+async def test_sold_grill_does_not_block_signing_in(hass, radio, account, add_entry) -> None:
+    """A grill that has left the account keeps its key while the others are updated."""
+    entry = add_entry(local_key="old-key")
+    device = entry.data[CONF_DEVICES][DSN]
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_DEVICES: {SECOND: {**device, "bt_mac_address": OTHER_MAC}, DSN: device}}
+    )
+    account.grills[SECOND] = ("Sold", "thermometer-mqtt-eu", "unused", 2)
+    account.key_errors = {SECOND: 404}
+    account.refresh()
+    result = await sign_in_again(hass, entry)
+    assert result["reason"] == "reauth_successful"
+    assert entry.data[CONF_DEVICES][DSN]["local_key"] == radio.key
+    assert entry.data[CONF_DEVICES][SECOND]["local_key"] == "old-key"
+
+
+@pytest.mark.parametrize(("status", "error"), [(404, "no_devices_found"), (500, "cannot_connect")])
+async def test_sign_in_that_updates_nothing_is_not_reported_as_working(
+    hass, radio, account, add_entry, status, error
+) -> None:
+    """The user is told when no key could be fetched."""
+    entry = add_entry(local_key="old-key")
+    account.key_errors = {DSN: status}
+    account.refresh()
+    result = await sign_in_again(hass, entry)
+    assert result["errors"] == {"base": error}
+    assert entry.data[CONF_DEVICES][DSN]["local_key"] == "old-key"

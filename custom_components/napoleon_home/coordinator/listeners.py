@@ -28,7 +28,6 @@ from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 from bleak_retry_connector import (
     BleakAbortedError,
-    BleakClientWithServiceCache,
     BleakConnectionError,
     BleakNotFoundError,
     BleakOutOfConnectionSlotsError,
@@ -49,6 +48,7 @@ from custom_components.napoleon_home.const import (
     POLL_PROPERTY_DELAY_S,
     PROBE_DISCONNECTED,
     PROP_BSMODE,
+    PROP_DTYPE,
     PROP_TYPE_BOOL,
     PROP_TYPE_STRING,
     RECONNECT_DELAY_S,
@@ -97,7 +97,7 @@ class NapoleonHomeBLEMixin:
         - ``self.hass`` (HomeAssistant)
         - ``self.config_entry`` (NapoleonHomeConfigEntry)
         - ``self.data`` (NapoleonHomeGrillState)
-        - ``self.async_set_updated_data(data)``
+        - ``self.async_update_listeners()``
 
     Initialise BLE state by calling ``_init_ble(mac, local_key)`` from ``__init__``.
 
@@ -118,8 +118,7 @@ class NapoleonHomeBLEMixin:
         def async_update_listeners(self) -> None:  # noqa: D102
             ...
 
-        def async_set_updated_data(self, data: NapoleonHomeGrillState) -> None:  # noqa: D102
-            ...
+        def _store_reported_dtype(self) -> None: ...
 
         async def async_refresh(self) -> None:  # noqa: D102
             ...
@@ -225,6 +224,8 @@ class NapoleonHomeBLEMixin:
             change: The type of advertisement change that fired this callback.
 
         """
+        if self._stopping or self._circuit_open:
+            return
         if self._connecting or self.connected:
             LOGGER.debug(
                 "Napoleon Home %s: setup_stage=advertisement_ignored state=%s rssi=%s change=%s",
@@ -284,7 +285,7 @@ class NapoleonHomeBLEMixin:
             try:
                 await session.connect(
                     device,
-                    on_disconnect=self._on_disconnect,
+                    on_disconnect=lambda _client: self._on_disconnect(session),
                     ble_device_callback=lambda: (
                         async_ble_device_from_address(self.hass, self._mac, connectable=True) or device
                     ),
@@ -436,7 +437,7 @@ class NapoleonHomeBLEMixin:
             self._register_bt_callback()
 
     @callback
-    def _on_disconnect(self, client: BleakClientWithServiceCache | None) -> None:
+    def _on_disconnect(self, session: NapoleonHomeBLESession) -> None:
         """
         Handle a BLE disconnection.
 
@@ -448,15 +449,15 @@ class NapoleonHomeBLEMixin:
         whether to try again.
 
         Args:
-            client: The disconnected BleakClient, or None if called manually.
+            session: The session that lost its connection.
 
         """
+        if self._session is not None and self._session is not session:
+            return  # An older connection closed late.
         self._session = None
         self._authenticated = False
         if self.data is not None:
-            # The app or the grill's own controls can change targets while Home
-            # Assistant is away, and polls may not report them on reconnecting.
-            self.data.target_temps = dict.fromkeys(self.data.target_temps)
+            self.data.clear_readings()
         if self.update_interval is not None:
             # Disconnected from an authenticated session — reset so the next reconnect
             # starts with a clean failure count rather than inheriting stale retries.
@@ -476,8 +477,7 @@ class NapoleonHomeBLEMixin:
         value = payload.get("v")
         if name is not None and value is not None:
             LOGGER.debug("Napoleon Home %s: gpr %s=%r", self._mac, name, value)
-            self.data.update_from_property(name, value)
-            self.async_set_updated_data(self.data)
+            self._apply_property(name, value)
 
     def _handle_odp(self, msg: dict[str, Any]) -> None:
         """Handle an ``Odp`` push notification from the grill."""
@@ -509,8 +509,19 @@ class NapoleonHomeBLEMixin:
             LOGGER.debug("Napoleon Home %s: push %s=%r (seq=%d)", self._mac, name, value, seq)
             if value != "":  # Empty target pushes carry no value, so ours still applies.
                 self._pushed.add(name)
-            self.data.update_from_property(name, value)
-            self.async_set_updated_data(self.data)
+            self._apply_property(name, value)
+
+    def _apply_property(self, name: str, value: Any) -> None:
+        """
+        Store a value and update the entities.
+
+        Avoids ``async_set_updated_data``, which restarts the poll timer. A grill
+        that pushes often enough would then never be polled for temperatures.
+        """
+        self.data.update_from_property(name, value)
+        if name == PROP_DTYPE:
+            self._store_reported_dtype()
+        self.async_update_listeners()
 
     def _handle_opr(self, msg: dict[str, Any]) -> None:
         """Handle an ``opr`` write-ACK from the grill (logged as debug)."""
@@ -623,12 +634,16 @@ class NapoleonHomeBLEMixin:
                 translation_placeholders={"property": name},
             ) from err
         except TimeoutError as err:
+            if may_disconnect and not session.connected:
+                return
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="write_timeout",
                 translation_placeholders={"property": name},
             ) from err
         except BleakError as err:
+            if may_disconnect and not session.connected:
+                return
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="write_failed",
@@ -636,8 +651,7 @@ class NapoleonHomeBLEMixin:
             ) from err
         # A value the grill pushed while we waited is more reliable than ours.
         if name not in self._pushed:
-            self.data.update_from_property(name, value)
-            self.async_set_updated_data(self.data)
+            self._apply_property(name, value)
 
     async def async_set_property_by_concept(self, concept: str, value: Any, *, may_disconnect: bool = False) -> None:
         """

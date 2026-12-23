@@ -56,11 +56,17 @@ from custom_components.napoleon_home.api import (
     NapoleonHomeApiClientAuthenticationError,
     NapoleonHomeApiClientCommunicationError,
     NapoleonHomeApiClientError,
+    NapoleonHomeApiClientNotFoundError,
 )
 from custom_components.napoleon_home.bluetooth import (
     NapoleonHomeAlreadyBondedError,
     NapoleonHomeBLESession,
     NapoleonHomeNotProvisionedError,
+)
+from custom_components.napoleon_home.config_flow_handler.find_grill import (
+    NapoleonHomeBLEConnectionError,
+    NapoleonHomeMacAddressRequiredError,
+    async_find_grill,
 )
 from custom_components.napoleon_home.const import (
     AYLA_DEFAULT_REGION,
@@ -88,11 +94,7 @@ from custom_components.napoleon_home.device_profiles import (
     resolve_profile,
 )
 from homeassistant import config_entries
-from homeassistant.components.bluetooth import (
-    BluetoothServiceInfoBleak,
-    async_ble_device_from_address,
-    async_discovered_service_info,
-)
+from homeassistant.components.bluetooth import BluetoothServiceInfoBleak, async_ble_device_from_address
 from homeassistant.const import CONF_PASSWORD, CONF_REGION, CONF_USERNAME
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -133,14 +135,6 @@ _CREDENTIALS_SCHEMA = vol.Schema(
 )
 
 
-class NapoleonHomeMacAddressRequiredError(HomeAssistantError):
-    """Raised when the flow cannot resolve a grill BLE MAC address."""
-
-
-class NapoleonHomeBLEConnectionError(HomeAssistantError):
-    """Raised when BLE authentication fails due to a connection error (e.g. timeout)."""
-
-
 class ProbeOutcome(enum.Enum):
     """Result of a BLE provisioning probe."""
 
@@ -148,39 +142,6 @@ class ProbeOutcome(enum.Enum):
     NOT_PROVISIONED = "not_provisioned"  # s:6
     BONDED_TO_OTHER = "bonded_to_other"  # ATT 0x05
     UNREACHABLE = "unreachable"  # device not found or probe inconclusive
-
-
-def _mac_variant_candidates(mac: str) -> list[str]:
-    """Return ordered MAC candidates including small last-byte offset variants."""
-    candidates: list[str] = []
-    seen: set[str] = set()
-
-    def _add(value: str) -> None:
-        normalised = value.strip().upper()
-        if not normalised or normalised in seen:
-            return
-        seen.add(normalised)
-        candidates.append(normalised)
-
-    _add(mac)
-
-    parts = mac.strip().upper().split(":")
-    if len(parts) != 6:
-        return candidates
-
-    try:
-        values = [int(part, 16) for part in parts]
-    except ValueError:
-        return candidates
-
-    # Ayla metadata can report a sibling interface MAC (for example Wi-Fi)
-    # that differs by a small last-byte offset from BLE.
-    original = values[5]
-    for delta in (1, 2, 3, -1, -2, -3):
-        values[5] = (original + delta) % 256
-        _add(":".join(f"{value:02X}" for value in values))
-
-    return candidates
 
 
 class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
@@ -291,6 +252,7 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="not_supported")
 
         await self.async_set_unique_id(discovery_info.address.upper())
+        self._abort_if_unique_id_configured()  # The user chose to ignore this grill.
 
         self._mac = discovery_info.address
         # Use the advertisement name if present; otherwise fall back to the address.
@@ -434,6 +396,8 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             yield
         except NapoleonHomeApiClientAuthenticationError:
             errors["base"] = "invalid_auth"
+        except NapoleonHomeApiClientNotFoundError:
+            errors["base"] = "no_devices_found"
         except NapoleonHomeApiClientCommunicationError:
             errors["base"] = "cannot_connect"
         except NapoleonHomeApiClientError:
@@ -589,8 +553,16 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                             len(devices),
                         )
 
-                candidates = [match] if match is not None else devices
+                # The discovered grill is not set up yet, so it can't be one that is.
+                configured = {
+                    dsn
+                    for entry in self.hass.config_entries.async_entries(DOMAIN)
+                    for dsn in entry.data.get(CONF_DEVICES, {})
+                }
+                candidates = [match] if match is not None else [d for d in devices if d[0] not in configured]
 
+                if devices and not candidates:
+                    return self.async_abort(reason="already_configured")
                 if not candidates:
                     errors["base"] = "no_devices_found"
                 else:
@@ -700,47 +672,16 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             if dsn in entry.data.get(CONF_DEVICES, {}):
                 return self.async_abort(reason="already_configured")
 
-        # Resolve connectable MAC candidates (offset variants + name-matched discoveries).
-        mac_candidates = await self._async_resolve_valid_mac(device_name)
-
-        # Full BLE authentication — try each candidate until one accepts the key.
-        mac: str | None = None
-        last_auth_err: ConfigEntryAuthFailed | None = None
-        had_ble_failure = False
-        for candidate in mac_candidates:
-            ble_device = async_ble_device_from_address(self.hass, candidate, connectable=True)
-            if ble_device is None:
-                LOGGER.debug("Napoleon Home %s: not discoverable for authentication — skipping", candidate)
-                continue
-            try:
-                async with NapoleonHomeBLESession(candidate) as session:
-                    await session.connect(ble_device)
-                    await session.authenticate(local_key)
-                mac = candidate
-                break
-            except NapoleonHomeAlreadyBondedError:
-                LOGGER.warning(
-                    "Napoleon Home %s: grill already bonded to another device — routing to factory reset guide",
-                    candidate,
-                )
-                return await self.async_step_factory_reset_guide()
-            except NapoleonHomeNotProvisionedError:
-                raise
-            except ConfigEntryAuthFailed as err:
-                LOGGER.debug("Napoleon Home %s: auth rejected (s:4) — trying next candidate", candidate)
-                last_auth_err = err
-            except Exception as err:  # noqa: BLE001
-                LOGGER.debug("Napoleon Home %s: BLE auth error — skipping candidate: %s", candidate, err)
-                had_ble_failure = True
-
-        if mac is None:
-            if had_ble_failure:
-                msg = f"Napoleon Home {mac_candidates[0]}: BLE connection failed during authentication"
-                raise NapoleonHomeBLEConnectionError(msg)
-            if last_auth_err is not None:
-                raise last_auth_err
-            msg = f"Napoleon Home {mac_candidates[0]}: grill not discoverable for authentication"
-            raise HomeAssistantError(msg)
+        # Only the discovered address is known to be this grill. A neighbour's grill
+        # must not send the user to reset or register their own.
+        own_mac = (self._mac or "").upper()
+        try:
+            mac = await async_find_grill(self.hass, own_mac, device_name, local_key, own={own_mac})
+        except NapoleonHomeAlreadyBondedError:
+            LOGGER.warning(
+                "Napoleon Home %s: grill already bonded to another device, routing to factory reset guide", own_mac
+            )
+            return await self.async_step_factory_reset_guide()
 
         self._mac = mac
         hub_unique_id = f"{self._username.lower()}_{self._region_key}"
@@ -792,54 +733,6 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             title=f"Napoleon Home ({self._username})",
             data={**hub_data, CONF_DEVICES: {dsn: device_data}},
         )
-
-    async def _async_resolve_valid_mac(self, device_name: str) -> list[str]:
-        """Return connectable MAC candidates for BLE authentication.
-
-        Builds candidates from offset variants of ``self._mac`` plus any currently
-        advertising devices whose name matches ``device_name`` (exact) or looks
-        like a Napoleon/Prestige grill (fuzzy fallback). Filters to those currently
-        discoverable as connectable. The original MAC is always tried first.
-
-        Raises:
-            NapoleonHomeMacAddressRequiredError: No connectable candidates found.
-
-        """
-        candidates: list[str] = []
-        seen: set[str] = set()
-
-        def _add_candidate(mac: str) -> None:
-            normalised = mac.strip().upper()
-            if not normalised or normalised in seen:
-                return
-            seen.add(normalised)
-            candidates.append(normalised)
-
-        for candidate in _mac_variant_candidates(self._mac or ""):
-            _add_candidate(candidate)
-
-        target_name = (device_name or "").strip().casefold()
-        prestige_like: list[str] = []
-        for service_info in async_discovered_service_info(self.hass, connectable=True):
-            address = service_info.address.upper()
-            name = (service_info.name or "").strip()
-            if not name:
-                continue
-            folded = name.casefold()
-            if target_name and folded == target_name:
-                _add_candidate(address)
-                continue
-            if name.startswith(DEVICE_BLE_NAME_PREFIXES):
-                prestige_like.append(address)
-
-        for mac in prestige_like:
-            _add_candidate(mac)
-
-        result = [m for m in candidates if async_ble_device_from_address(self.hass, m, connectable=True) is not None]
-        if not result:
-            msg = f"Napoleon Home {self._mac}: grill not discoverable — ensure it is powered on"
-            raise NapoleonHomeMacAddressRequiredError(msg)
-        return result
 
     async def async_step_reauth(
         self,
@@ -895,7 +788,7 @@ class NapoleonHomeConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             if "base" not in errors:
                 updated_devices = dict(devices)
-                for dsn, (local_key, local_key_id) in zip(dsns, keys, strict=True):
+                for dsn, (local_key, local_key_id) in keys.items():
                     updated_devices[dsn] = {
                         **updated_devices[dsn],
                         CONF_LOCAL_KEY: local_key,

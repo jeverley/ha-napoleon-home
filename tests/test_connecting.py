@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -10,13 +11,23 @@ from bleak_retry_connector import BleakConnectionError, BleakNotFoundError
 import pytest
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
+from custom_components.napoleon_home.const import CONF_DEVICES
 from custom_components.napoleon_home.repairs import async_create_fix_flow
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
 DOMAIN = "napoleon_home"
 DSN = "AC000W000000001"
 PROBE = "sensor.grill_probe_1"
+TANK_KEYS = (
+    "tank_weight",
+    "tank_unit",
+    "gas_tank_name",
+    "empty_tank_weight",
+    "full_tank_weight",
+    "tank_calibrated",
+)
 
 
 async def start(hass, entry) -> None:
@@ -232,3 +243,124 @@ async def test_polls_regularly_while_connected(hass, radio, add_entry) -> None:
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
     await settle(hass)
     assert float(hass.states.get(PROBE).state) == 80
+
+
+async def test_unloading_while_pairing_lets_go_of_the_grill(hass, radio, add_entry) -> None:
+    """A grill that is left connected stops advertising, so it could not be found again."""
+    entry = add_entry()
+    await start(hass, entry)
+    radio.pairing = asyncio.Event()
+    radio.advertise()
+    await hass.async_block_till_done()
+    assert radio.link.is_connected
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await settle(hass)
+    assert not radio.link.is_connected
+
+
+async def test_timeout_after_connecting_lets_go_of_the_grill(hass, radio, add_entry) -> None:
+    """A step that fails after connecting does not leave the connection open."""
+    await start(hass, add_entry())
+    radio.notify_error = TimeoutError()
+    radio.advertise()
+    await settle(hass)
+    assert not radio.link.is_connected
+    radio.notify_error = None
+    await wait_for_retry(hass)
+    assert radio.accepted == [True]
+
+
+async def test_old_connection_closing_late_is_ignored(hass, radio, add_entry) -> None:
+    """Only the current connection can make the entities unavailable."""
+    await start(hass, add_entry())
+    radio.advertise()
+    await settle(hass)
+    old = radio.link
+    old.drop()
+    await settle(hass)
+    old._on_disconnect(old)  # noqa: SLF001
+    await settle(hass)
+    assert hass.states.get("binary_sensor.grill_status").state == "on"
+    assert radio.connections == 2
+
+
+async def test_last_cook_is_not_shown_on_reconnecting(hass, radio, add_entry) -> None:
+    """An automation must not act on the temperature from the previous cook."""
+    await start(hass, add_entry())
+    radio.advertise()
+    await settle(hass)
+    seen = []
+    async_track_state_change_event(hass, [PROBE], lambda event: seen.append(event.data["new_state"].state))
+    radio.properties["PRB_TMP_ONE"] = 20.0
+    radio.link.drop()
+    await settle(hass)
+    assert "unavailable" in seen
+    assert "71.0" not in seen
+    assert seen[-1] == "20.0"
+
+
+async def test_pushes_do_not_delay_the_poll(hass, radio, add_entry) -> None:
+    """Temperatures depend on the poll, however often other values are pushed."""
+    entry = add_entry()
+    await start(hass, entry)
+    radio.advertise()
+    await settle(hass)
+    scheduled = entry.runtime_data[DSN]._unsub_refresh  # noqa: SLF001
+    assert scheduled is not None
+    radio.link.send({"o": "Odp", "i": 900, "p": {"n": "PRB_TMP_ONE", "v": 80.0}})
+    await settle(hass)
+    assert float(hass.states.get(PROBE).state) == 80
+    assert entry.runtime_data[DSN]._unsub_refresh is scheduled  # noqa: SLF001
+
+
+async def test_grill_that_drops_the_connection_as_it_powers_off(hass, radio, add_entry) -> None:
+    """Losing the connection is what switching the grill off looks like."""
+    await start(hass, add_entry())
+    radio.advertise()
+    await settle(hass)
+    radio.drop_on = "TOFF"
+    await hass.services.async_call("button", "press", {"entity_id": "button.grill_power_off"}, blocking=True)
+    assert "TOFF" in [msg["p"].get("n") for msg in radio.received]
+
+
+async def test_grill_already_on_and_paired_elsewhere_is_not_tried_again(hass, radio, add_entry) -> None:
+    """Retries stop even when the grill was advertising before the integration loaded."""
+    radio.bonded_elsewhere = True
+    radio.advertise()
+    await start(hass, add_entry())
+    radio.advertise(name="Prestige-changed")
+    await wait_for_retry(hass)
+    assert radio.connections == 1
+
+
+async def test_grill_paired_elsewhere_is_recognised_through_a_proxy(hass, radio, add_entry) -> None:
+    """ESPHome reports the refusal differently from a built-in adapter."""
+    radio.through_proxy = True
+    issue = await raise_repair(hass, radio, add_entry(), bonded_elsewhere=True)
+    assert issue.translation_key == "already_bonded"
+
+
+async def test_messages_are_split_to_suit_a_proxy(hass, radio, add_entry) -> None:
+    """The simulated grill refuses a message that is too long for one packet."""
+    radio.through_proxy = True
+    await start(hass, add_entry())
+    radio.advertise()
+    await settle(hass)
+    assert radio.accepted == [True]
+
+
+async def test_natural_gas_reported_by_the_grill_removes_tank_entities(hass, radio, add_entry) -> None:
+    """The fuel type is remembered, and applied without the user doing anything."""
+    entry = add_entry()
+    radio.refused = set()
+    radio.properties["DTYPE"] = 3
+    await start(hass, entry)
+    assert hass.states.get("sensor.grill_tank_weight") is not None
+    radio.advertise()
+    await settle(hass)
+    assert entry.data[CONF_DEVICES][DSN]["dtype"] == 3
+    left = {e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)}
+    assert not {f"{DSN}_{key}" for key in TANK_KEYS} & left
+    assert f"{DSN}_probe_1" in left
+    assert hass.states.get(PROBE).state == "71.0"
+    assert radio.connections == 2, "one reload is enough"

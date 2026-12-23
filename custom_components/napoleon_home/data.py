@@ -145,6 +145,20 @@ class NapoleonHomeGrillState:
     gas_tank_name: str | None = None
     firmware_version: str | None = None
 
+    def clear_readings(self) -> None:
+        """
+        Forget everything that may have changed by the next connection.
+
+        Otherwise the last cook's temperatures would show again until the first
+        poll finishes. Targets can also change through the app, and polls may not
+        report them.
+        """
+        self.probe_temps = dict.fromkeys(self.probe_temps)
+        self.target_temps = dict.fromkeys(self.target_temps)
+        self.probe_stat = 0
+        self.battery_level = None
+        self.tank_weight = None
+
     def probe_connected(self, probe: int) -> bool:
         """Return True if the given probe (1-indexed) is connected.
 
@@ -160,9 +174,9 @@ class NapoleonHomeGrillState:
     def probe_temp(self, probe: int) -> float | None:
         """Return the current temperature for a probe, or None if unavailable.
 
-        Returns None when the probe is not connected (per probe_stat), the value
-        has not yet been received from the grill, or the value equals the
-        disconnected sentinel (4095).
+        Returns None when the value has not yet been received from the grill or
+        equals the disconnected sentinel (4095). Whether probe_stat applies depends
+        on the channel, so the entity checks that.
 
         Args:
             probe: Probe number (1–4).
@@ -171,8 +185,6 @@ class NapoleonHomeGrillState:
             The temperature in Celsius, or None.
 
         """
-        if not self.probe_connected(probe):
-            return None
         val = self.probe_temps.get(probe)
         if val is None or val >= PROBE_DISCONNECTED:
             return None

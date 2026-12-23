@@ -59,7 +59,7 @@ async def test_reauth_refreshes_fuel_type(hass, setup_grill, fetched, stored) ->
     with patch(CLIENT) as client:
 
         async def _keys(*_args):
-            return [("new", 2)], "access", "refresh", 0.0
+            return {DSN: ("new", 2)}, "access", "refresh", 0.0
 
         async def _dtype(*_args):
             return fetched

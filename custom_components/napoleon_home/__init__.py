@@ -85,18 +85,36 @@ async def async_migrate_entry(
     return True
 
 
+# Entities that make no sense for a natural gas grill, by unique ID suffix.
+_TANK_ENTITIES: tuple[tuple[Platform, str], ...] = (
+    (Platform.BINARY_SENSOR, "tank_calibrated"),
+    (Platform.NUMBER, "empty_tank_weight"),
+    (Platform.NUMBER, "full_tank_weight"),
+    (Platform.SENSOR, "gas_tank_name"),
+    (Platform.SENSOR, "tank_unit"),
+    (Platform.SENSOR, "tank_weight"),
+)
+
+# Selects that earlier versions created and the grill never let us change.
+_RETIRED_ENTITIES: tuple[tuple[Platform, str], ...] = (
+    (Platform.SELECT, "device_model"),
+    (Platform.SELECT, "tank_unit"),
+)
+
+
 @callback
-def _async_remove_retired_entities(hass: HomeAssistant, entry: NapoleonHomeConfigEntry) -> None:
+def _async_remove_unused_entities(hass: HomeAssistant, coordinators: NapoleonHomeCoordinators) -> None:
     """
-    Remove selects that earlier versions created and the grill never let us change.
+    Remove entities that are no longer provided for a grill.
 
     Done at setup instead of in a migration so the entry can still be opened by
     an earlier version if the user rolls back.
     """
     registry = er.async_get(hass)
-    for dsn in entry.data.get(CONF_DEVICES, {}):
-        for key in ("tank_unit", "device_model"):
-            entity_id = registry.async_get_entity_id(Platform.SELECT, DOMAIN, f"{dsn}_{key}")
+    for dsn, coordinator in coordinators.items():
+        unused = _RETIRED_ENTITIES if coordinator.has_gas_tank else _RETIRED_ENTITIES + _TANK_ENTITIES
+        for platform, key in unused:
+            entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{dsn}_{key}")
             if entity_id is not None:
                 registry.async_remove(entity_id)
 
@@ -117,8 +135,8 @@ async def async_setup_entry(
             continue
         coordinators[dsn] = NapoleonHomeDataUpdateCoordinator(hass, entry, dsn)
     entry.runtime_data = coordinators
-    _async_remove_retired_entities(hass, entry)
     await asyncio.gather(*(c.async_config_entry_first_refresh() for c in coordinators.values()))
+    _async_remove_unused_entities(hass, coordinators)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True

@@ -26,6 +26,8 @@ from custom_components.napoleon_home.api import (
     NapoleonHomeApiClientCommunicationError,
     NapoleonHomeApiClientError,
 )
+from custom_components.napoleon_home.bluetooth import NapoleonHomeAlreadyBondedError, NapoleonHomeNotProvisionedError
+from custom_components.napoleon_home.config_flow_handler.find_grill import async_find_grill, mac_variant_candidates
 from custom_components.napoleon_home.config_flow_handler.schemas import get_options_schema
 from custom_components.napoleon_home.const import (
     AYLA_REGIONS,
@@ -51,8 +53,10 @@ from custom_components.napoleon_home.device_profiles import (
     resolve_profile,
 )
 from homeassistant import config_entries
+from homeassistant.components.bluetooth import async_rediscover_address
 from homeassistant.const import CONF_PASSWORD, CONF_REGION, CONF_USERNAME
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     SelectOptionDict,
@@ -203,18 +207,11 @@ class NapoleonHomeOptionsFlow(config_entries.OptionsFlow):
                 self._devices = available
                 self._password = password
 
-                if len(available) == 1:
-                    dsn, name, mac, oem_model = available[0]
-                    try:
-                        return await self._async_create_device(
-                            client, username, password, region_key, dsn, name, mac, oem_model
-                        )
-                    except ConfigEntryAuthFailed:
-                        errors["base"] = "invalid_auth"
-                    except HomeAssistantError:
-                        errors["base"] = "cannot_connect"
-                else:
+                if len(available) > 1:
                     return await self.async_step_pick_grill()
+                result, errors = await self._async_try_create_device(client, available[0])
+                if result is not None:
+                    return result
 
         return self.async_show_form(
             step_id="add_grill",
@@ -229,35 +226,16 @@ class NapoleonHomeOptionsFlow(config_entries.OptionsFlow):
     ) -> config_entries.ConfigFlowResult:
         """Let the user select which grill to add when multiple are available."""
         errors: dict[str, str] = {}
-        entry = self.config_entry
-        username: str = entry.data[CONF_USERNAME]
-        region_key: str = entry.data[CONF_REGION]
 
         if user_input is not None:
             selected_dsn = user_input[CONF_DSN]
-            name = next((n for dsn, n, _mac, _oem in self._devices if dsn == selected_dsn), selected_dsn)
-            mac = next((_mac for dsn, _n, _mac, _oem in self._devices if dsn == selected_dsn), "")
-            oem_model = next((_oem for dsn, _n, _mac, _oem in self._devices if dsn == selected_dsn), "")
-            try:
-                region = AYLA_REGIONS[region_key]
-                session = async_get_clientsession(self.hass)
-                client = NapoleonHomeApiClient(region, session)
-                return await self._async_create_device(
-                    client, username, self._password, region_key, selected_dsn, name, mac, oem_model
-                )
-            except NapoleonHomeApiClientAuthenticationError:
-                errors["base"] = "invalid_auth"
-            except NapoleonHomeApiClientCommunicationError:
-                errors["base"] = "cannot_connect"
-            except NapoleonHomeApiClientError:
-                errors["base"] = "unknown"
-            except ConfigEntryAuthFailed:
-                errors["base"] = "invalid_auth"
-            except HomeAssistantError:
-                errors["base"] = "cannot_connect"
-            except Exception:  # noqa: BLE001
-                LOGGER.exception("Unexpected exception during Napoleon Home grill pick")
-                errors["base"] = "unknown"
+            client = NapoleonHomeApiClient(
+                AYLA_REGIONS[self.config_entry.data[CONF_REGION]], async_get_clientsession(self.hass)
+            )
+            device = next(device for device in self._devices if device[0] == selected_dsn)
+            result, errors = await self._async_try_create_device(client, device)
+            if result is not None:
+                return result
 
         options = [SelectOptionDict(value=dsn, label=name) for dsn, name, _mac, _oem in self._devices]
         schema = vol.Schema(
@@ -273,25 +251,40 @@ class NapoleonHomeOptionsFlow(config_entries.OptionsFlow):
             errors=errors,
         )
 
-    async def _async_create_device(
-        self,
-        client: NapoleonHomeApiClient,
-        username: str,
-        password: str,
-        region_key: str,
-        dsn: str,
-        name: str,
-        mac: str,
-        oem_model: str,
-    ) -> config_entries.ConfigFlowResult:
-        """Fetch the local key and add the grill to entry.data[CONF_DEVICES]."""
-        _, local_key, local_key_id, access_token, refresh_token, token_expiry = await client.async_get_local_key(
-            username, password, dsn=dsn
-        )
+    async def _async_try_create_device(
+        self, client: NapoleonHomeApiClient, device: tuple[str, str, str, str]
+    ) -> tuple[config_entries.ConfigFlowResult | None, dict[str, str]]:
+        """Add a grill, returning the result or the error to show."""
+        try:
+            return await self._async_create_device(client, device), {}
+        except NapoleonHomeApiClientAuthenticationError:
+            error = "invalid_auth"
+        except NapoleonHomeApiClientCommunicationError:
+            error = "cannot_connect"
+        except NapoleonHomeAlreadyBondedError:
+            error = "already_bonded"
+        except NapoleonHomeNotProvisionedError:
+            error = "ble_not_provisioned"
+        except ConfigEntryAuthFailed:
+            error = "ble_key_rejected"
+        except HomeAssistantError:
+            error = "ble_auth_failed"
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("Unexpected exception while adding a Napoleon Home grill")
+            error = "unknown"
+        return None, {"base": error}
 
-        if not mac:
-            msg = f"Napoleon Home {dsn}: cannot add grill without BLE MAC"
-            raise HomeAssistantError(msg)
+    async def _async_create_device(
+        self, client: NapoleonHomeApiClient, device: tuple[str, str, str, str]
+    ) -> config_entries.ConfigFlowResult:
+        """Fetch the local key, find the grill and add it to entry.data[CONF_DEVICES]."""
+        dsn, name, cloud_mac, oem_model = device
+        _, local_key, local_key_id, access_token, refresh_token, token_expiry = await client.async_get_local_key(
+            self.config_entry.data[CONF_USERNAME], self._password, dsn=dsn
+        )
+        # The account can report the address of another interface, such as Wi-Fi, so
+        # only an address that accepts the key is saved.
+        mac = await async_find_grill(self.hass, cloud_mac, name, local_key, own=mac_variant_candidates(cloud_mac))
 
         profile = resolve_profile(oem_model)
         entry = self.config_entry
@@ -332,13 +325,18 @@ class NapoleonHomeOptionsFlow(config_entries.OptionsFlow):
             return self.async_abort(reason="no_devices_found")
 
         if user_input is not None:
-            mac_to_remove = user_input["mac"]
-            updated_devices = {mac: d for mac, d in devices.items() if mac != mac_to_remove}
+            dsn_to_remove = user_input["mac"]
             self.hass.config_entries.async_update_entry(
                 entry,
-                data={**entry.data, CONF_DEVICES: updated_devices},
+                data={**entry.data, CONF_DEVICES: {dsn: d for dsn, d in devices.items() if dsn != dsn_to_remove}},
             )
             await self.hass.config_entries.async_reload(entry.entry_id)
+            registry = dr.async_get(self.hass)
+            for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+                if (DOMAIN, dsn_to_remove) in device.identifiers:
+                    registry.async_remove_device(device.id)
+            # Offer the grill again if it is still nearby, as deleting the device does.
+            async_rediscover_address(self.hass, devices[dsn_to_remove][CONF_BT_MAC])
             return self.async_abort(reason="grill_removed")
 
         options = [SelectOptionDict(value=mac, label=d.get("name", mac)) for mac, d in devices.items()]

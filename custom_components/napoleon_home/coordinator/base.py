@@ -133,6 +133,27 @@ class NapoleonHomeDataUpdateCoordinator(DataUpdateCoordinator[NapoleonHomeGrillS
         """Return what a DTYPE value means on this model, or None if unknown."""
         return None if dtype is None else self.profile.gas_models.get(dtype)
 
+    def _store_reported_dtype(self) -> None:
+        """
+        Remember a DTYPE the grill reported itself.
+
+        Tank entities are decided when the entry loads, before the grill connects.
+        Saving a new value also reloads the entry, so they are decided again.
+        """
+        dtype = self.data.dtype
+        if self._gas_model(dtype) is None or dtype == self.device_data.get(CONF_DTYPE):
+            return
+        self.hass.config_entries.async_update_entry(
+            self.config_entry,
+            data={
+                **self.config_entry.data,
+                CONF_DEVICES: {
+                    **self.config_entry.data[CONF_DEVICES],
+                    self._dsn: {**self.device_data, CONF_DTYPE: dtype},
+                },
+            },
+        )
+
     @property
     def model_name(self) -> str:
         """Return the model name, with the grill size when DTYPE is known."""
@@ -165,7 +186,7 @@ class NapoleonHomeDataUpdateCoordinator(DataUpdateCoordinator[NapoleonHomeGrillS
         When the grill is offline or authentication has not yet completed, the
         method returns the existing state without raising an error. Temperatures
         and state-change events are also propagated immediately via
-        ``async_set_updated_data`` from the notification callback, so entities
+        ``async_update_listeners`` from the notification callback, so entities
         update as soon as the grill pushes a value rather than waiting for this
         cycle.
 

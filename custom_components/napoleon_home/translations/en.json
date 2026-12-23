@@ -51,7 +51,8 @@
       "already_configured": "This Napoleon Home grill is already configured.",
       "device_added_to_account": "The Napoleon Home grill has been added to your existing account.",
       "discovery_required": "This integration can only be added via Bluetooth discovery. Power on your grill and it will appear automatically.",
-      "not_supported": "This device is not a Napoleon grill."
+      "not_supported": "This device is not a Napoleon grill.",
+      "reauth_successful": "You are signed in again."
     }
   },
   "options": {
@@ -76,7 +77,7 @@
       },
       "add_grill": {
         "title": "Add Napoleon Home grill",
-        "description": "Enter your Napoleon app account password to add another grill ({username}).",
+        "description": "Turn on the grill you want to add and keep it within Bluetooth range, then enter your Napoleon app account password ({username}).",
         "data": {
           "password": "Password"
         }
@@ -103,7 +104,11 @@
     "error": {
       "invalid_auth": "Invalid credentials. Check your Napoleon app email and password.",
       "cannot_connect": "Failed to connect to the Napoleon cloud. Check your internet connection.",
-      "unknown": "Unexpected error. Check the Home Assistant logs for details."
+      "unknown": "Unexpected error. Check the Home Assistant logs for details.",
+      "already_bonded": "The grill is paired with another device. Factory reset it, set it up in the Napoleon app, then try again.",
+      "ble_not_provisioned": "The grill is not registered. Finish setting it up in the Napoleon app, then try again.",
+      "ble_key_rejected": "The grill rejected the key from your Napoleon account. Check that the right grill is powered on and within range.",
+      "ble_auth_failed": "Failed to connect to the grill via Bluetooth. Ensure the grill is powered on and within range."
     },
     "abort": {
       "grill_added": "The Napoleon Home grill has been added.",

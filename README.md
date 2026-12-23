@@ -94,7 +94,7 @@ This integration can only be added via Bluetooth discovery. Power on your grill 
 | Password | Your Napoleon app password               |
 | Region   | The region your account is registered in |
 
-If your account has multiple grills, you will be prompted to select which one to configure. Additional grills can be added afterwards via **Add grill** on the integration page.
+If your account has multiple grills, you will be prompted to select which one to configure. To add another grill later, turn it on, keep it within Bluetooth range, then click **Configure** and **Add grill**.
 
 ### Options
 
@@ -106,7 +106,7 @@ After setup, click **Configure** on the integration to adjust:
 
 ### Fuel type
 
-The fuel type is read from your Napoleon account when you add a grill or sign in again. Tank entities are left out for grills that run on natural gas. If the fuel type shows as unknown, click **Configure**, then **Fuel type**, and choose it yourself.
+The fuel type is read from your Napoleon account when you add a grill or sign in again. Tank entities are removed for grills that run on natural gas. If the fuel type shows as unknown, click **Configure**, then **Fuel type**, and choose it yourself.
 
 ## Troubleshooting
 

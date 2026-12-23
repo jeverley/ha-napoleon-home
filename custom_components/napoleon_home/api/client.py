@@ -40,6 +40,12 @@ class NapoleonHomeApiClientCommunicationError(
     """Exception to indicate a communication error with the Ayla cloud."""
 
 
+class NapoleonHomeApiClientNotFoundError(
+    NapoleonHomeApiClientCommunicationError,
+):
+    """Exception to indicate that the account no longer has a device."""
+
+
 class NapoleonHomeApiClientAuthenticationError(
     NapoleonHomeApiClientError,
 ):
@@ -65,6 +71,9 @@ def _verify_response_or_raise(response: aiohttp.ClientResponse) -> None:
         raise NapoleonHomeApiClientAuthenticationError(
             msg,
         )
+    if response.status == 404:
+        msg = "Not found"
+        raise NapoleonHomeApiClientNotFoundError(msg)
     response.raise_for_status()
 
 
@@ -179,7 +188,7 @@ class NapoleonHomeApiClient:
         username: str,
         password: str,
         dsns: list[str],
-    ) -> tuple[list[tuple[str, int]], str, str, float]:
+    ) -> tuple[dict[str, tuple[str, int]], str, str, float]:
         """
         Sign in once and fetch fresh local keys for the given list of DSNs.
 
@@ -193,8 +202,8 @@ class NapoleonHomeApiClient:
 
         Returns:
             ``(keys, access_token, refresh_token, token_expiry)`` where ``keys``
-            is a list of ``(local_key, local_key_id)`` tuples in the same
-            order as ``dsns``.
+            maps each DSN to ``(local_key, local_key_id)``. A grill that is no
+            longer in the account is left out, so it can't block the others.
 
         Raises:
             NapoleonHomeApiClientAuthenticationError: If sign-in fails.
@@ -202,7 +211,21 @@ class NapoleonHomeApiClient:
 
         """
         access_token, refresh_token, expiry = await self._async_sign_in(username, password)
-        keys = list(await asyncio.gather(*[self._async_fetch_local_key(access_token, dsn) for dsn in dsns]))
+        results = await asyncio.gather(
+            *[self._async_fetch_local_key(access_token, dsn) for dsn in dsns], return_exceptions=True
+        )
+        keys: dict[str, tuple[str, int]] = {}
+        missing: BaseException | None = None
+        for dsn, result in zip(dsns, results, strict=True):
+            if isinstance(result, NapoleonHomeApiClientNotFoundError):
+                LOGGER.warning("Napoleon Home %s: grill is no longer in the Napoleon account", dsn)
+                missing = result
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                keys[dsn] = result
+        if missing is not None and not keys:
+            raise missing
         return keys, access_token, refresh_token, expiry
 
     async def async_refresh_token(

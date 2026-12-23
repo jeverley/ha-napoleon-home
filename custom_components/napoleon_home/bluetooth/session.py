@@ -51,6 +51,8 @@ from custom_components.napoleon_home.const import (
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
+ATT_INSUFFICIENT_AUTHENTICATION = 5
+
 _AUTH_NOT_PROVISIONED = "not_provisioned"
 _AUTH_REJECTED = "rejected"
 _AUTH_ACCEPTED = "accepted"
@@ -69,6 +71,9 @@ def _is_pairing_rejected(err: Exception) -> bool:
 
 
 def _is_att_insufficient_auth(err: Exception) -> bool:
+    # ESPHome proxies raise a plain BleakError from an error that carries the ATT code.
+    if getattr(getattr(err.__cause__, "error", None), "error", None) == ATT_INSUFFICIENT_AUTHENTICATION:
+        return True
     return (
         isinstance(err, BleakDBusError)
         and err.dbus_error == "org.bluez.Error.Failed"
@@ -258,6 +263,16 @@ class NapoleonHomeBLESession:
             ble_device_callback=ble_device_callback,
         )
 
+        try:
+            await self._async_prepare_link(self._client)
+        except BaseException:
+            # Includes being cancelled. A link left open would hold the grill, which
+            # stops it from advertising and Home Assistant from reconnecting.
+            await self.disconnect()
+            raise
+
+    async def _async_prepare_link(self, client: BleakClientWithServiceCache) -> None:
+        """Read the grill's details, pair, subscribe to the outbox and agree the message size."""
         LOGGER.debug("Napoleon Home %s: BLE connected, reading open characteristics", self._mac)
 
         # 0x2A00 (Generic Access Device Name) and GATT_CHAR_OEM_MODEL are both
@@ -272,7 +287,7 @@ class NapoleonHomeBLESession:
         # bonded link. On first run this triggers Just Works SMP; on subsequent runs
         # BlueZ uses the stored LTK and pair() returns immediately.
         try:
-            await self._client.pair()
+            await client.pair()
             LOGGER.debug("Napoleon Home %s: BLE link bonded/encrypted", self._mac)
         except Exception as err:
             if _is_pairing_rejected(err):
@@ -291,16 +306,17 @@ class NapoleonHomeBLESession:
         self._display_name = await self._read_gatt_char_string(DISPLAY_NAME_UUID, "display name")
 
         try:
-            await self._client.start_notify(OUTBOX_UUID, self._on_bleak_notification)
+            await client.start_notify(OUTBOX_UUID, self._on_bleak_notification)
         except Exception as err:
             self._raise_if_bonded(err)
             raise
 
         # Negotiate a large MTU so the full Oac payload fits in one write.
-        _acquire = getattr(getattr(self._client, "_backend", self._client), "_acquire_mtu", None)
+        # Only BlueZ has to be asked. Other backends already know the size.
+        _acquire = getattr(getattr(client, "_backend", client), "_acquire_mtu", None)
         if callable(_acquire):
             await _acquire()  # type: ignore[misc]
-            self._mtu = self._client.mtu_size
+        self._mtu = client.mtu_size
 
         LOGGER.debug("Napoleon Home %s: outbox subscribed (MTU=%d)", self._mac, self._mtu)
 
